@@ -1,4 +1,8 @@
 #requires -Version 5.1
+param(
+   [switch]$Audio
+)
+
 $ErrorActionPreference = 'Stop'
 
 # Install everything next to this script and make sure yt-dlp can find it.
@@ -11,7 +15,7 @@ if ($env:Path -notlike "*$InstallDir*") { $env:Path = "$InstallDir;$env:Path" }
 #     and the optional Python libs (mutagen, pycryptodomex, certifi, brotli,
 #     websockets, requests, ...), so those never need separate installs.
 #   - ffmpeg/ffprobe are required for --remux-video / --embed-thumbnail /
-#     --audio-quality post-processing used below.
+#     --extract-audio / --audio-quality post-processing used below.
 #   - A JavaScript runtime (Deno) is recommended for full YouTube support;
 #     yt-dlp auto-fetches its EJS bundle at runtime once a runtime is on PATH.
 # See https://github.com/yt-dlp/yt-dlp#dependencies
@@ -106,17 +110,37 @@ if (-not (Get-DependencyPath 'deno.exe') -and
 # Main loop
 # ---------------------------------------------------------------------------
 & $YtDlp -U
+
+if ($Audio) {
+   Write-Host "Mode: Audio only (lossless FLAC when available, otherwise MP3)" -ForegroundColor Cyan
+} else {
+   Write-Host "Mode: Video (MP4)" -ForegroundColor Cyan
+}
+
 while ($true) {
    Write-Host "`n~~~~~~~~~~~~~~~~~"
-   Write-Host "Enter Video Link: " -ForegroundColor Green -NoNewline
+   Write-Host "Enter Link: " -ForegroundColor Green -NoNewline
    $videoLink = Read-Host
-   # if ($videoLink -match "^(https?://)?(www\.)?(youtube\.com/watch\?v=|youtu\.be/)[a-zA-Z0-9_-]+") {
+   if ([string]::IsNullOrWhiteSpace($videoLink)) { continue }
+
    $videoTitle = & $YtDlp --get-title $videoLink
-   Write-Host "Video Title: $videoTitle`n" -ForegroundColor Green
-   & $YtDlp --audio-quality 0 `
-            --remux-video mp4 `
-            --embed-thumbnail $videoLink
-   # } else {
-   #    Write-Host "Invalid Video link"
-   # }
+   Write-Host "Title: $videoTitle`n" -ForegroundColor Green
+
+   if ($Audio) {
+      # yt-dlp's default audio sort already prioritizes lossless codecs
+      # (flac/alac > wav/aiff > opus > aac > mp3). These rules keep or convert
+      # true lossless sources to FLAC (preserving --embed-thumbnail support)
+      # and fall back to highest-quality VBR MP3 for lossy sources.
+      & $YtDlp -x `
+               --audio-format 'flac>flac/wav>flac/alac>flac/aiff>flac/mp3' `
+               --audio-quality 0 `
+               --embed-thumbnail `
+               --embed-metadata `
+               $videoLink
+   } else {
+      & $YtDlp --audio-quality 0 `
+               --remux-video mp4 `
+               --embed-thumbnail `
+               $videoLink
+   }
 }
