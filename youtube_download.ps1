@@ -1,8 +1,4 @@
 #requires -Version 5.1
-param(
-   [switch]$Audio
-)
-
 $ErrorActionPreference = 'Stop'
 
 # Install everything next to this script and make sure yt-dlp can find it.
@@ -92,6 +88,15 @@ function Install-Deno {
    }
 }
 
+function Show-Mode {
+   param([bool]$IsAudio)
+   if ($IsAudio) {
+      Write-Host "Mode: Audio only (lossless FLAC when available, otherwise MP3)" -ForegroundColor Cyan
+   } else {
+      Write-Host "Mode: Video (MP4)" -ForegroundColor Cyan
+   }
+}
+
 # Resolve / install each dependency.
 if (-not (Get-DependencyPath 'yt-dlp.exe')) { Install-YtDlp }
 $YtDlp = Get-DependencyPath 'yt-dlp.exe'
@@ -111,36 +116,51 @@ if (-not (Get-DependencyPath 'deno.exe') -and
 # ---------------------------------------------------------------------------
 & $YtDlp -U
 
-if ($Audio) {
-   Write-Host "Mode: Audio only (lossless FLAC when available, otherwise MP3)" -ForegroundColor Cyan
-} else {
-   Write-Host "Mode: Video (MP4)" -ForegroundColor Cyan
-}
+$isAudioMode = $false
+Show-Mode -IsAudio $isAudioMode
+Write-Host "Type -a for Audio mode or -v for Video mode." -ForegroundColor DarkGray
 
 while ($true) {
    Write-Host "`n~~~~~~~~~~~~~~~~~"
    Write-Host "Enter Link: " -ForegroundColor Green -NoNewline
-   $videoLink = Read-Host
-   if ([string]::IsNullOrWhiteSpace($videoLink)) { continue }
+   $userInput = Read-Host
+   if ([string]::IsNullOrWhiteSpace($userInput)) { continue }
+   $userInput = $userInput.Trim()
 
-   $videoTitle = & $YtDlp --get-title $videoLink
+   if ($userInput -eq '-a') {
+      if ($isAudioMode) {
+         Write-Host "Already in Audio mode." -ForegroundColor DarkGray
+      } else {
+         $isAudioMode = $true
+         Show-Mode -IsAudio $isAudioMode
+      }
+      continue
+   }
+
+   if ($userInput -eq '-v') {
+      if (-not $isAudioMode) {
+         Write-Host "Already in Video mode." -ForegroundColor DarkGray
+      } else {
+         $isAudioMode = $false
+         Show-Mode -IsAudio $isAudioMode
+      }
+      continue
+   }
+
+   $videoTitle = & $YtDlp --get-title $userInput
    Write-Host "Title: $videoTitle`n" -ForegroundColor Green
 
-   if ($Audio) {
-      # yt-dlp's default audio sort already prioritizes lossless codecs
-      # (flac/alac > wav/aiff > opus > aac > mp3). These rules keep or convert
-      # true lossless sources to FLAC (preserving --embed-thumbnail support)
-      # and fall back to highest-quality VBR MP3 for lossy sources.
+   if ($isAudioMode) {
       & $YtDlp -x `
                --audio-format 'flac>flac/wav>flac/alac>flac/aiff>flac/mp3' `
                --audio-quality 0 `
                --embed-thumbnail `
                --embed-metadata `
-               $videoLink
+               $userInput
    } else {
       & $YtDlp --audio-quality 0 `
                --remux-video mp4 `
                --embed-thumbnail `
-               $videoLink
+               $userInput
    }
 }
