@@ -12,9 +12,8 @@
     exactCut: true,
     isDownloading: false,
     depsBusy: false,
-    isAppUpdating: false,
     appVersion: "",
-    lastReleaseUrl: null,
+    appUpdateAvailable: null,
     lastOutputPath: null,
 
     // Media & Preview
@@ -45,7 +44,6 @@
   const $ = (id) => document.getElementById(id);
 
   const el = {
-    appShell: $("app-shell"),
     appVersionTag: $("app-version-tag"),
     pillYtDlp: $("pill-ytdlp"),
     pillFfmpeg: $("pill-ffmpeg"),
@@ -56,20 +54,6 @@
     themeIconSun: $("theme-icon-sun"),
     themeIconMoon: $("theme-icon-moon"),
     themeToggleLabel: $("theme-toggle-label"),
-
-    updateErrorBanner: $("update-error-banner"),
-    updateErrorTitle: $("update-error-title"),
-    updateErrorDetail: $("update-error-detail"),
-    btnRetryAppUpdate: $("btn-retry-app-update"),
-    btnOpenRelease: $("btn-open-release"),
-    btnDismissUpdateError: $("btn-dismiss-update-error"),
-
-    updateOverlay: $("update-overlay"),
-    updateVersionBadge: $("update-version-badge"),
-    updateOverlayMessage: $("update-overlay-message"),
-    updateProgressFill: $("update-progress-fill"),
-    updateProgressPct: $("update-progress-pct"),
-    updateProgressBytes: $("update-progress-bytes"),
 
     urlInput: $("url-input"),
     btnClearUrl: $("btn-clear-url"),
@@ -247,7 +231,7 @@
   // ---------------------------------------------------------------------------
   function renderDeps(deps) {
     state.depsBusy = Boolean(deps.busy);
-    el.btnUpdateYtDlp.disabled = state.depsBusy || state.isDownloading || !deps.yt_dlp;
+    el.btnUpdateYtDlp.disabled = state.depsBusy || state.isDownloading;
     el.btnInstallDeps.disabled = state.depsBusy || state.isDownloading;
 
     if (deps.yt_dlp) {
@@ -339,18 +323,6 @@
     if (persist) saveSettings();
   }
 
-  function formatBytes(bytes) {
-    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-    const units = ["B", "KB", "MB", "GB"];
-    let val = bytes;
-    let idx = 0;
-    while (val >= 1024 && idx < units.length - 1) {
-      val /= 1024;
-      idx++;
-    }
-    return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
-  }
-
   function renderAppUpdate(upd) {
     if (!upd) return;
     if (upd.current_version) {
@@ -358,52 +330,16 @@
       el.appVersionTag.textContent = `v${upd.current_version}`;
     }
 
-    const blocking = Boolean(upd.blocking);
-    state.isAppUpdating = blocking;
-    el.updateOverlay.classList.toggle("hidden", !blocking);
-    if (el.appShell) {
-      el.appShell.inert = blocking;
-    }
-
-    if (blocking) {
-      el.updateErrorBanner.classList.add("hidden");
-      const fromVer = upd.current_version ? `v${upd.current_version}` : "current";
-      const toVer = upd.latest_version ? `v${upd.latest_version}` : "latest";
-      el.updateVersionBadge.textContent = `${fromVer} → ${toVer}`;
-      el.updateOverlayMessage.textContent = upd.message || "Updating application...";
-
-      if (typeof upd.progress_percent === "number") {
-        el.updateProgressFill.classList.remove("indeterminate");
-        el.updateProgressFill.style.width = `${clamp(upd.progress_percent, 0, 100).toFixed(1)}%`;
-        el.updateProgressPct.textContent =
-          upd.phase === "restarting"
-            ? "Restarting..."
-            : upd.phase === "installing"
-              ? "Installing..."
-              : `${upd.progress_percent.toFixed(1)}%`;
-      } else {
-        el.updateProgressFill.classList.add("indeterminate");
-        el.updateProgressPct.textContent = "Working...";
-      }
-
-      if (upd.total_bytes && upd.total_bytes > 0) {
-        el.updateProgressBytes.textContent = `${formatBytes(upd.downloaded_bytes)} / ${formatBytes(upd.total_bytes)}`;
-      } else if (upd.downloaded_bytes > 0) {
-        el.updateProgressBytes.textContent = formatBytes(upd.downloaded_bytes);
-      } else {
-        el.updateProgressBytes.textContent = "";
-      }
-      return;
-    }
-
-    if (upd.phase === "failed") {
-      state.lastReleaseUrl = upd.release_url || null;
-      el.updateErrorTitle.textContent = upd.message || "Auto-update failed";
-      el.updateErrorDetail.textContent = upd.error || "";
-      el.btnOpenRelease.classList.toggle("hidden", !state.lastReleaseUrl);
-      el.updateErrorBanner.classList.remove("hidden");
+    if (upd.state === "update_available" && upd.latest_version) {
+      state.appUpdateAvailable = upd.latest_version;
+      el.btnUpdateYtDlp.textContent = `Update (v${upd.latest_version})`;
+      el.btnUpdateYtDlp.classList.add("btn-update-available");
+      el.btnUpdateYtDlp.title = `App v${upd.latest_version} available! Click to open GitHub Releases and update yt-dlp`;
     } else {
-      el.updateErrorBanner.classList.add("hidden");
+      state.appUpdateAvailable = null;
+      el.btnUpdateYtDlp.textContent = "Update";
+      el.btnUpdateYtDlp.classList.remove("btn-update-available");
+      el.btnUpdateYtDlp.title = "Update yt-dlp and check for newer app releases";
     }
   }
 
@@ -1000,7 +936,6 @@
   // URL Inspection & Preview Loading
   // ---------------------------------------------------------------------------
   async function inspectCurrentUrl() {
-    if (state.isAppUpdating) return;
     const url = el.urlInput.value.trim();
     if (!url) return;
 
@@ -1141,7 +1076,6 @@
   }
 
   async function startDownload() {
-    if (state.isAppUpdating) return;
     const url = el.urlInput.value.trim();
     if (!url) {
       showResultBanner("warn", "Please paste a media URL first.");
@@ -1217,28 +1151,6 @@
   });
   el.btnThemeToggle.addEventListener("click", () => {
     setTheme(state.theme === "light" ? "dark" : "light");
-  });
-
-  el.btnRetryAppUpdate.addEventListener("click", async () => {
-    el.updateErrorBanner.classList.add("hidden");
-    const resp = await fetch("/api/app-update/retry", { method: "POST" });
-    if (!resp.ok) {
-      const data = await resp.json().catch(() => ({}));
-      appendLog(data.error || "Could not retry app update.", "warn");
-    }
-  });
-
-  el.btnOpenRelease.addEventListener("click", async () => {
-    if (!state.lastReleaseUrl) return;
-    await fetch("/api/open-url", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: state.lastReleaseUrl }),
-    });
-  });
-
-  el.btnDismissUpdateError.addEventListener("click", () => {
-    el.updateErrorBanner.classList.add("hidden");
   });
 
   el.btnBrowse.addEventListener("click", async () => {

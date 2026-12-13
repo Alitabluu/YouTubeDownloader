@@ -1,8 +1,7 @@
 use crate::config::{AppSettings, enriched_path_env, load_settings, save_settings};
 use crate::deps::{DependencyStatus, ensure_dependencies, find_executable, probe_dependencies, run_yt_dlp_update};
 use crate::updater::{
-    AppUpdateStatus, CURRENT_VERSION, GITHUB_REPO, UpdatePhase, download_and_install_update,
-    fetch_latest_release, is_newer_version,
+    AppUpdateStatus, CURRENT_VERSION, GITHUB_REPO, fetch_latest_release, is_newer_version,
 };
 use crate::ytdlp::{
     DownloadRequest, MediaInfo, PreviewStreamSource, ProgressUpdate, build_download_args,
@@ -85,7 +84,6 @@ pub struct AppState {
     pub deps_busy: RwLock<bool>,
     pub app_update: std::sync::RwLock<AppUpdateStatus>,
     pub app_update_busy: AtomicBool,
-    exit_handler: std::sync::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub active_job: Mutex<Option<ActiveProcess>>,
     pub preview_streams: RwLock<HashMap<String, PreviewStreamSource>>,
     pub events_tx: broadcast::Sender<ServerEvent>,
@@ -103,9 +101,8 @@ impl AppState {
         Arc::new(Self {
             settings: RwLock::new(load_settings()),
             deps_busy: RwLock::new(false),
-            app_update: std::sync::RwLock::new(AppUpdateStatus::initial()),
+            app_update: std::sync::RwLock::new(AppUpdateStatus::checking()),
             app_update_busy: AtomicBool::new(false),
-            exit_handler: std::sync::RwLock::new(None),
             active_job: Mutex::new(None),
             preview_streams: RwLock::new(HashMap::new()),
             events_tx,
@@ -113,30 +110,11 @@ impl AppState {
         })
     }
 
-    pub fn set_exit_handler<F>(&self, handler: F)
-    where
-        F: Fn() + Send + Sync + 'static,
-    {
-        if let Ok(mut guard) = self.exit_handler.write() {
-            *guard = Some(Arc::new(handler));
-        }
-    }
-
-    pub fn request_exit(&self) {
-        if let Ok(guard) = self.exit_handler.read() {
-            if let Some(ref handler) = *guard {
-                handler();
-                return;
-            }
-        }
-        std::process::exit(0);
-    }
-
     pub fn get_app_update(&self) -> AppUpdateStatus {
         self.app_update
             .read()
             .map(|g| g.clone())
-            .unwrap_or_else(|_| AppUpdateStatus::initial())
+            .unwrap_or_else(|_| AppUpdateStatus::up_to_date(None))
     }
 
     pub fn set_app_update(&self, status: AppUpdateStatus) {
@@ -168,7 +146,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/pick-folder", post(api_pick_folder))
         .route("/api/open-path", post(api_open_path))
         .route("/api/open-url", post(api_open_url))
-        .route("/api/app-update/retry", post(api_retry_app_update))
         .route("/api/deps/bootstrap", post(api_bootstrap_deps))
         .route("/api/deps/update", post(api_update_ytdlp))
         .route("/api/inspect", post(api_inspect))
@@ -227,21 +204,6 @@ async fn api_get_state(State(state): State<Arc<AppState>>) -> Json<StateResponse
     })
 }
 
-fn reject_if_updating(state: &AppState) -> Result<(), (StatusCode, Json<ErrorBody>)> {
-    let upd = state.get_app_update();
-    if upd.blocking {
-        let target = upd
-            .latest_version
-            .map(|v| format!(" to v{v}"))
-            .unwrap_or_default();
-        return Err(err_json(
-            StatusCode::LOCKED,
-            format!("Media Downloader is updating{target}. Please wait for the app to restart."),
-        ));
-    }
-    Ok(())
-}
-
 async fn api_save_settings(
     State(state): State<Arc<AppState>>,
     Json(mut payload): Json<AppSettings>,
@@ -262,10 +224,7 @@ struct PickFolderResponse {
     path: Option<String>,
 }
 
-async fn api_pick_folder(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<PickFolderResponse>, (StatusCode, Json<ErrorBody>)> {
-    reject_if_updating(&state)?;
+async fn api_pick_folder(State(state): State<Arc<AppState>>) -> Json<PickFolderResponse> {
     let current = state.settings.read().await.output_dir.clone();
     let picked = tokio::task::spawn_blocking(move || {
         let mut dialog = rfd::FileDialog::new().set_title("Choose Download Folder");
@@ -287,7 +246,7 @@ async fn api_pick_folder(
         let _ = save_settings(&s);
     }
 
-    Ok(Json(PickFolderResponse { path: picked }))
+    Json(PickFolderResponse { path: picked })
 }
 
 #[derive(Deserialize)]
@@ -338,34 +297,94 @@ struct OpenUrlRequest {
     url: String,
 }
 
-async fn api_open_url(
-    Json(req): Json<OpenUrlRequest>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let trimmed = req.url.trim();
+fn open_release_url_in_browser(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
     let allowed_prefix = format!("https://github.com/{GITHUB_REPO}");
     if !trimmed.starts_with(&allowed_prefix) {
-        return Err(err_json(
-            StatusCode::BAD_REQUEST,
-            "Only GitHub release URLs for this app can be opened.",
-        ));
+        return Err("Only GitHub release URLs for this app can be opened.".to_string());
     }
 
     #[cfg(windows)]
     {
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", trimmed]);
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()
-            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to open browser: {e}")))?;
+        std::process::Command::new("explorer")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
     }
 
+    Ok(())
+}
+
+async fn api_open_url(
+    Json(req): Json<OpenUrlRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    open_release_url_in_browser(&req.url)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Checks GitHub Releases on startup and automatically downloads, swaps, and restarts
-/// when a newer version is published.
-pub fn spawn_app_update_task(state: Arc<AppState>, auto_install: bool) {
+/// Performs a read-only GitHub Releases check. Never downloads or overwrites executables.
+async fn check_app_update_once(
+    state: &AppState,
+    open_browser_if_available: bool,
+    log_when_up_to_date: bool,
+) {
+    state.set_app_update(AppUpdateStatus::checking());
+
+    match fetch_latest_release(&state.http_client).await {
+        Ok(Some(release)) if is_newer_version(CURRENT_VERSION, &release.version) => {
+            state.set_app_update(AppUpdateStatus::available(
+                release.version.clone(),
+                release.release_url.clone(),
+            ));
+            if open_browser_if_available {
+                state.emit_log(
+                    format!(
+                        "App update available: v{} -> v{}. Opening GitHub Releases in your browser...",
+                        CURRENT_VERSION, release.version
+                    ),
+                    "info",
+                );
+                if let Err(e) = open_release_url_in_browser(&release.release_url) {
+                    state.emit_log(format!("Could not open release page: {e}"), "warn");
+                }
+            } else {
+                state.emit_log(
+                    format!(
+                        "New version available: Media Downloader v{} (current: v{}). Click 'Update' in the top bar to open the release page and update yt-dlp.",
+                        release.version, CURRENT_VERSION
+                    ),
+                    "info",
+                );
+            }
+        }
+        Ok(Some(release)) => {
+            state.set_app_update(AppUpdateStatus::up_to_date(Some(release.version)));
+            if log_when_up_to_date {
+                state.emit_log(
+                    format!("Media Downloader is up to date (v{CURRENT_VERSION})."),
+                    "success",
+                );
+            }
+        }
+        Ok(None) => {
+            state.set_app_update(AppUpdateStatus::up_to_date(None));
+            if log_when_up_to_date {
+                state.emit_log(
+                    format!("Media Downloader is up to date (v{CURRENT_VERSION})."),
+                    "success",
+                );
+            }
+        }
+        Err(e) => {
+            state.set_app_update(AppUpdateStatus::up_to_date(None));
+            state.emit_log(format!("App update check skipped: {e}"), "muted");
+        }
+    }
+}
+
+/// Runs a non-blocking read-only GitHub Releases check in the background.
+pub fn spawn_app_update_check(state: Arc<AppState>, open_browser_if_available: bool) {
     if state
         .app_update_busy
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -383,155 +402,8 @@ pub fn spawn_app_update_task(state: Arc<AppState>, auto_install: bool) {
         }
         let _reset = ResetFlag(state.clone());
 
-        if !auto_install {
-            state.set_app_update(AppUpdateStatus::up_to_date(None));
-            return;
-        }
-
-        state.set_app_update(AppUpdateStatus::initial());
-
-        let release_opt = match fetch_latest_release(&state.http_client).await {
-            Ok(opt) => opt,
-            Err(e) => {
-                state.emit_log(format!("App update check skipped: {e}"), "muted");
-                state.set_app_update(AppUpdateStatus::up_to_date(None));
-                return;
-            }
-        };
-
-        let Some(release) = release_opt else {
-            state.set_app_update(AppUpdateStatus::up_to_date(None));
-            return;
-        };
-
-        if !is_newer_version(CURRENT_VERSION, &release.version) {
-            state.set_app_update(AppUpdateStatus::up_to_date(Some(release.version)));
-            return;
-        }
-
-        state.emit_log(
-            format!(
-                "New app version available: v{} -> v{}. Starting automatic update...",
-                CURRENT_VERSION, release.version
-            ),
-            "info",
-        );
-
-        // Lock UI and backend against downloads/conversions immediately.
-        state.set_app_update(AppUpdateStatus {
-            phase: UpdatePhase::Downloading,
-            current_version: CURRENT_VERSION.to_string(),
-            latest_version: Some(release.version.clone()),
-            release_url: Some(release.release_url.clone()),
-            progress_percent: Some(0.0),
-            downloaded_bytes: 0,
-            total_bytes: release.expected_size,
-            message: format!("Downloading update v{}...", release.version),
-            blocking: true,
-            error: None,
-        });
-
-        // Cancel any download that may have raced in before the update check finished.
-        let active_pid = {
-            let mut guard = state.active_job.lock().await;
-            guard.as_mut().and_then(|proc_info| {
-                proc_info.cancelled = true;
-                proc_info.pid
-            })
-        };
-        if let Some(pid) = active_pid {
-            kill_process_tree(pid).await;
-        }
-
-        let st_progress = state.clone();
-        let rel_ver = release.version.clone();
-        let rel_url = release.release_url.clone();
-
-        let install_res = download_and_install_update(
-            &state.http_client,
-            &release,
-            move |downloaded, total, pct| {
-                let phase = if pct.is_some_and(|p| p >= 100.0) {
-                    UpdatePhase::Installing
-                } else {
-                    UpdatePhase::Downloading
-                };
-                let message = match phase {
-                    UpdatePhase::Installing => {
-                        format!("Verifying & installing v{rel_ver}...")
-                    }
-                    _ => format!("Downloading update v{rel_ver}..."),
-                };
-                st_progress.set_app_update(AppUpdateStatus {
-                    phase,
-                    current_version: CURRENT_VERSION.to_string(),
-                    latest_version: Some(rel_ver.clone()),
-                    release_url: Some(rel_url.clone()),
-                    progress_percent: pct,
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                    message,
-                    blocking: true,
-                    error: None,
-                });
-            },
-        )
-        .await;
-
-        match install_res {
-            Ok(()) => {
-                state.emit_log(
-                    format!("Updated to v{}. Restarting application...", release.version),
-                    "success",
-                );
-                state.set_app_update(AppUpdateStatus {
-                    phase: UpdatePhase::Restarting,
-                    current_version: CURRENT_VERSION.to_string(),
-                    latest_version: Some(release.version.clone()),
-                    release_url: Some(release.release_url.clone()),
-                    progress_percent: Some(100.0),
-                    downloaded_bytes: release.expected_size.unwrap_or(0),
-                    total_bytes: release.expected_size,
-                    message: format!("Update v{} installed! Restarting...", release.version),
-                    blocking: true,
-                    error: None,
-                });
-                tokio::time::sleep(Duration::from_millis(450)).await;
-                state.request_exit();
-                // Safety net in case the window loop doesn't exit immediately.
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                std::process::exit(0);
-            }
-            Err(e) => {
-                state.emit_log(format!("Automatic app update failed: {e}"), "error");
-                state.set_app_update(AppUpdateStatus {
-                    phase: UpdatePhase::Failed,
-                    current_version: CURRENT_VERSION.to_string(),
-                    latest_version: Some(release.version.clone()),
-                    release_url: Some(release.release_url.clone()),
-                    progress_percent: None,
-                    downloaded_bytes: 0,
-                    total_bytes: release.expected_size,
-                    message: format!("Failed to auto-update to v{}", release.version),
-                    blocking: false,
-                    error: Some(e),
-                });
-            }
-        }
+        check_app_update_once(&state, open_browser_if_available, open_browser_if_available).await;
     });
-}
-
-async fn api_retry_app_update(
-    State(state): State<Arc<AppState>>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    if state.active_job.lock().await.is_some() {
-        return Err(err_json(
-            StatusCode::CONFLICT,
-            "Wait for the active download to finish before updating the app.",
-        ));
-    }
-    spawn_app_update_task(state, true);
-    Ok(StatusCode::ACCEPTED)
 }
 
 /// Runs dependency bootstrap (yt-dlp, ffmpeg/ffprobe, deno) in the background.
@@ -582,22 +454,18 @@ pub fn spawn_bootstrap_task(state: Arc<AppState>, auto_startup: bool) {
     });
 }
 
-async fn api_bootstrap_deps(
-    State(state): State<Arc<AppState>>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    reject_if_updating(&state)?;
+async fn api_bootstrap_deps(State(state): State<Arc<AppState>>) -> StatusCode {
     spawn_bootstrap_task(state, false);
-    Ok(StatusCode::ACCEPTED)
+    StatusCode::ACCEPTED
 }
 
 async fn api_update_ytdlp(
     State(state): State<Arc<AppState>>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    reject_if_updating(&state)?;
     if state.active_job.lock().await.is_some() {
         return Err(err_json(
             StatusCode::CONFLICT,
-            "Wait for the active download to finish before updating yt-dlp.",
+            "Wait for the active download to finish before checking for updates.",
         ));
     }
     {
@@ -605,7 +473,7 @@ async fn api_update_ytdlp(
         if *busy {
             return Err(err_json(
                 StatusCode::CONFLICT,
-                "Dependency operation already in progress.",
+                "Update operation already in progress.",
             ));
         }
         *busy = true;
@@ -616,13 +484,24 @@ async fn api_update_ytdlp(
 
     let st = state.clone();
     tokio::spawn(async move {
+        // 1. Check GitHub Releases for a newer app version (opens release page if newer).
+        if st
+            .app_update_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            check_app_update_once(&st, true, true).await;
+            st.app_update_busy.store(false, Ordering::SeqCst);
+        }
+
+        // 2. Update yt-dlp if present (or install latest standalone binary).
         let st_log = st.clone();
         if let Err(e) = run_yt_dlp_update(&st.http_client, move |line, level| {
             st_log.emit_log(line, level);
         })
         .await
         {
-            st.emit_log(format!("Update failed: {e}"), "error");
+            st.emit_log(format!("yt-dlp update failed: {e}"), "error");
         }
         *st.deps_busy.write().await = false;
         let final_status = probe_dependencies(false).await;
@@ -643,7 +522,6 @@ async fn api_inspect(
     State(state): State<Arc<AppState>>,
     Json(req): Json<InspectRequest>,
 ) -> Result<Json<MediaInfo>, (StatusCode, Json<ErrorBody>)> {
-    reject_if_updating(&state)?;
     let Some(yt_dlp) = find_executable("yt-dlp.exe") else {
         return Err(err_json(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -766,7 +644,6 @@ async fn api_start_download(
     State(state): State<Arc<AppState>>,
     Json(req): Json<DownloadRequest>,
 ) -> Result<Json<StartDownloadResponse>, (StatusCode, Json<ErrorBody>)> {
-    reject_if_updating(&state)?;
     if req.url.trim().is_empty() {
         return Err(err_json(StatusCode::BAD_REQUEST, "Please enter a media URL."));
     }

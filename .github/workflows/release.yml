@@ -41,8 +41,7 @@ jobs:
             "--remap-path-prefix=$cargoHome=/cargo",
             "--remap-path-prefix=$rustupHome=/rustup",
             "--remap-path-prefix=$env:USERPROFILE=/user",
-            "-C", "link-arg=/PDBALTPATH:yt_downloader.pdb",
-            "-C", "link-arg=/BREPRO"
+            "-C", "link-arg=/PDBALTPATH:yt_downloader.pdb"
           ) -join " "
           $env:RUSTFLAGS = $flags
           cargo build --release --locked

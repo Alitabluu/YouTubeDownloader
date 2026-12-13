@@ -6,35 +6,17 @@ mod server;
 mod updater;
 mod ytdlp;
 
-use server::{AppState, build_router, spawn_app_update_task, spawn_bootstrap_task};
+use server::{AppState, build_router, spawn_app_update_check, spawn_bootstrap_task};
 use std::net::SocketAddr;
 use tao::dpi::{LogicalSize, Size};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
 
-#[derive(Debug, Clone, Copy)]
-enum AppUserEvent {
-    Exit,
-}
-
 fn main() {
     let server_only = std::env::args().any(|a| a == "--server-only");
-    let skip_auto_update = server_only || std::env::args().any(|a| a == "--no-auto-update");
-
     let state = AppState::new();
-
-    let event_loop = if server_only {
-        None
-    } else {
-        let el = EventLoopBuilder::<AppUserEvent>::with_user_event().build();
-        let proxy = el.create_proxy();
-        state.set_exit_handler(move || {
-            let _ = proxy.send_event(AppUserEvent::Exit);
-        });
-        Some(el)
-    };
 
     // Start embedded async HTTP/SSE server on an ephemeral loopback port.
     // Using http://127.0.0.1:<port> gives WebView2 a valid HTTP origin & Referer header,
@@ -55,11 +37,10 @@ fn main() {
             let local_addr = listener.local_addr().expect("failed to get local address");
             let _ = addr_tx.send(local_addr);
 
-            // Clean up any leftover `.old` executable from a previous self-update.
-            updater::cleanup_old_executable_async();
-
-            // Check GitHub Releases for a newer version of this app on startup.
-            spawn_app_update_task(bg_state.clone(), !skip_auto_update);
+            // Read-only startup check for newer GitHub releases (non-blocking).
+            if !server_only {
+                spawn_app_update_check(bg_state.clone(), false);
+            }
 
             // Auto-bootstrap missing dependencies (yt-dlp / ffmpeg / deno) on startup,
             // matching youtube_download.ps1 behavior without blocking window launch.
@@ -85,7 +66,7 @@ fn main() {
         }
     }
 
-    let event_loop = event_loop.expect("event loop must exist in GUI mode");
+    let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title("YouTube & Media Downloader")
         .with_inner_size(LogicalSize::new(1120.0, 960.0))
@@ -109,15 +90,12 @@ fn main() {
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        match event {
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            }
-            | Event::UserEvent(AppUserEvent::Exit) => {
-                *control_flow = ControlFlow::Exit;
-            }
-            _ => {}
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            *control_flow = ControlFlow::Exit;
         }
     });
 }
