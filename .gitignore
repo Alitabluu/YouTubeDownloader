@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.pdb
+yt-dlp.exe
+ffmpeg.exe
+ffprobe.exe
+deno.exe
+settings.json
+*.WebView2/
+*.exe
+.ytdl_trim_*/

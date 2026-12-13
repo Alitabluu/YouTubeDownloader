@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <title>YouTube &amp; Media Downloader</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header & Dependency Status -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="5 3 19 12 5 21 5 3"></polygon>
+          </svg>
+        </div>
+        <div>
+          <h1>Media Downloader</h1>
+          <span class="subtitle">Powered by yt-dlp &amp; FFmpeg</span>
+        </div>
+      </div>
+
+      <div class="deps-bar">
+        <span id="pill-ytdlp" class="dep-pill loading" title="yt-dlp executable">yt-dlp: checking...</span>
+        <span id="pill-ffmpeg" class="dep-pill loading" title="FFmpeg / FFprobe">ffmpeg: checking...</span>
+        <span id="pill-js" class="dep-pill loading" title="JavaScript runtime (Deno / Node / Bun)">js: checking...</span>
+        <button id="btn-install-deps" class="btn btn-ghost btn-sm hidden" title="Download missing dependencies">Install Missing</button>
+        <button id="btn-update-ytdlp" class="btn btn-ghost btn-sm" title="Run yt-dlp -U">Update yt-dlp</button>
+      </div>
+    </header>
+
+    <main class="main-grid">
+      <!-- Left / Top Controls Column -->
+      <section class="card controls-card">
+        <!-- URL Input Row -->
+        <div class="field-group">
+          <label for="url-input">Media URL</label>
+          <div class="url-row">
+            <input
+              id="url-input"
+              type="url"
+              placeholder="Paste a YouTube, Twitch, SoundCloud, Vimeo, X, or any yt-dlp URL..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="btn-clear-url" class="btn btn-icon hidden" title="Clear URL" aria-label="Clear URL">&times;</button>
+            <button id="btn-inspect" class="btn btn-secondary">Load Preview</button>
+          </div>
+        </div>
+
+        <!-- Mode & Output Folder Row -->
+        <div class="settings-row">
+          <div class="field-group mode-group">
+            <label>Download Mode</label>
+            <div class="segmented" role="radiogroup" aria-label="Download mode">
+              <button id="mode-video" class="seg-btn active" data-mode="video" type="button">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+                  <polygon points="10 9 15 12 10 15 10 9"></polygon>
+                </svg>
+                Video <span class="seg-hint">MP4</span>
+              </button>
+              <button id="mode-audio" class="seg-btn" data-mode="audio" type="button">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M9 18V5l12-2v13"></path>
+                  <circle cx="6" cy="18" r="3"></circle>
+                  <circle cx="18" cy="16" r="3"></circle>
+                </svg>
+                Audio <span id="audio-mode-hint" class="seg-hint">Best</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="field-group folder-group">
+            <label for="output-dir-input">Save Folder</label>
+            <div class="folder-row">
+              <input id="output-dir-input" type="text" readonly title="Download destination folder" />
+              <button id="btn-browse" class="btn btn-ghost" type="button">Browse</button>
+              <button id="btn-open-folder" class="btn btn-ghost" type="button" title="Open folder in Explorer">Open</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Audio Quality / Compatibility Switch (shown in Audio mode) -->
+        <div id="audio-profile-bar" class="audio-profile-bar hidden" role="group" aria-label="Audio output profile">
+          <span class="audio-profile-title">Audio Output</span>
+          <div class="profile-switch-wrap">
+            <button id="audio-profile-quality" class="profile-opt active" type="button" title="Best native audio quality using priority order (FLAC, OPUS, M4A, MP3)">
+              Quality
+            </button>
+            <button
+              id="audio-profile-switch"
+              class="switch-track"
+              type="button"
+              role="switch"
+              aria-checked="false"
+              aria-label="Toggle between Quality and Compatibility (MP3)"
+              title="Switch between best native Quality and universal MP3 Compatibility"
+            >
+              <span class="switch-thumb"></span>
+            </button>
+            <button id="audio-profile-compat" class="profile-opt" type="button" title="Download as universal MP3 (V0)">
+              Compatibility
+            </button>
+          </div>
+          <span id="audio-profile-desc" class="audio-profile-desc">FLAC &rarr; OPUS &rarr; M4A &rarr; MP3</span>
+        </div>
+
+        <!-- Preview & Clip Trimmer Section -->
+        <div class="preview-section">
+          <div class="preview-header">
+            <div class="media-meta">
+              <div id="media-title" class="media-title">Paste a link to load preview &amp; clip timeline</div>
+              <div id="media-sub" class="media-sub">Supports YouTube embeds &amp; direct stream preview for other sites</div>
+            </div>
+            <div class="preview-header-actions">
+              <span id="preview-source-badge" class="badge hidden"></span>
+              <button id="btn-switch-preview" class="btn btn-ghost btn-xs hidden" type="button">Switch Player</button>
+            </div>
+          </div>
+
+          <!-- Embedded Video / Audio Preview Stage -->
+          <div id="player-stage" class="player-stage empty">
+            <div id="player-placeholder" class="player-placeholder">
+              <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="2" y="4" width="20" height="16" rx="2.5"></rect>
+                <polygon points="10 8.5 16 12 10 15.5 10 8.5"></polygon>
+              </svg>
+              <span id="placeholder-text">Video or audio preview will appear here</span>
+            </div>
+            <div id="yt-player-host" class="player-layer hidden"></div>
+            <video id="html5-video" class="player-layer hidden" controls playsinline></video>
+            <div id="html5-audio-wrap" class="audio-stage hidden">
+              <img id="audio-thumb" class="audio-thumb hidden" alt="Track thumbnail" />
+              <audio id="html5-audio" controls></audio>
+            </div>
+          </div>
+
+          <!-- Twitch-Clip Style Trimmer -->
+          <div class="trim-card">
+            <div class="trim-top-row">
+              <label class="toggle-label">
+                <input id="crop-enabled" type="checkbox" />
+                <span>Crop / Trim Clip</span>
+                <code class="flag-tag">--download-sections</code>
+              </label>
+
+              <div class="trim-playback-btns">
+                <button id="btn-play-clip" class="btn btn-ghost btn-xs" type="button" disabled title="Play selected clip range">Play Clip</button>
+                <button id="btn-set-start" class="btn btn-ghost btn-xs" type="button" disabled title="Set Start to current playback position">[ Set Start</button>
+                <button id="btn-set-end" class="btn btn-ghost btn-xs" type="button" disabled title="Set End to current playback position">Set End ]</button>
+                <label class="mini-check" title="Loop playback inside the selected clip range">
+                  <input id="loop-clip" type="checkbox" checked />
+                  <span>Loop</span>
+                </label>
+                <button id="btn-reset-crop" class="btn btn-ghost btn-xs" type="button" title="Reset to full duration">Reset</button>
+              </div>
+            </div>
+
+            <!-- Dual-Handle Range Slider (Twitch Clip Style) -->
+            <div id="timeline-wrap" class="timeline-wrap disabled" aria-label="Clip trim timeline">
+              <div id="timeline-track" class="timeline-track">
+                <div id="timeline-dim-left" class="timeline-dim left"></div>
+                <div id="timeline-dim-right" class="timeline-dim right"></div>
+                <div id="timeline-selection" class="timeline-selection" title="Drag to pan clip window"></div>
+                <div id="timeline-chapters" class="timeline-chapters"></div>
+                <div id="timeline-playhead" class="timeline-playhead"></div>
+                <div id="handle-start" class="trim-handle handle-start" role="slider" tabindex="0" aria-label="Clip start time">
+                  <span class="handle-grip"></span>
+                  <span id="tip-start" class="handle-tip">00:00</span>
+                </div>
+                <div id="handle-end" class="trim-handle handle-end" role="slider" tabindex="0" aria-label="Clip end time">
+                  <span class="handle-grip"></span>
+                  <span id="tip-end" class="handle-tip">00:00</span>
+                </div>
+              </div>
+              <div class="timeline-scale">
+                <span id="scale-start">00:00</span>
+                <span id="scale-current" class="scale-current">Now: 00:00</span>
+                <span id="scale-end">--:--</span>
+              </div>
+            </div>
+
+            <!-- Chapters Quick-Select Bar (auto-shown when video has chapters) -->
+            <div id="chapters-bar" class="chapters-bar hidden"></div>
+
+            <!-- Manual Timestamp Textboxes & Exact Cut Option -->
+            <div class="timestamp-row">
+              <div class="ts-field">
+                <label for="start-input">Start</label>
+                <input id="start-input" type="text" placeholder="00:00:00" autocomplete="off" spellcheck="false" />
+              </div>
+              <span class="ts-arrow" aria-hidden="true">&rarr;</span>
+              <div class="ts-field">
+                <label for="end-input">End</label>
+                <input id="end-input" type="text" placeholder="inf (end)" autocomplete="off" spellcheck="false" />
+              </div>
+
+              <div id="clip-length-badge" class="clip-length-badge">Full length</div>
+
+              <label class="mini-check exact-cut-check" title="Uses --force-keyframes-at-cuts for frame-accurate start/end times (slightly slower than keyframe-aligned cuts)">
+                <input id="exact-cut" type="checkbox" checked />
+                <span>Exact cut</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Download Action & Progress Bar -->
+        <div class="action-bar">
+          <button id="btn-download" class="btn btn-primary btn-lg" type="button">
+            Download Video (MP4)
+          </button>
+          <button id="btn-cancel" class="btn btn-danger btn-lg hidden" type="button">
+            Cancel
+          </button>
+        </div>
+
+        <div id="progress-panel" class="progress-panel hidden">
+          <div class="progress-meta">
+            <span id="progress-stage">Starting...</span>
+            <span id="progress-stats"></span>
+          </div>
+          <div class="progress-track">
+            <div id="progress-fill" class="progress-fill"></div>
+          </div>
+        </div>
+
+        <div id="result-banner" class="result-banner hidden">
+          <div id="result-text" class="result-text"></div>
+          <div class="result-actions">
+            <button id="btn-reveal-file" class="btn btn-secondary btn-sm hidden" type="button">Show in Folder</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Live yt-dlp Output Console -->
+      <section class="card console-card">
+        <div class="console-header">
+          <div class="console-title">
+            <span id="console-dot" class="status-dot idle"></span>
+            <h2>yt-dlp Output</h2>
+            <span id="console-count" class="console-count">0 lines</span>
+          </div>
+          <div class="console-actions">
+            <button id="btn-copy-logs" class="btn btn-ghost btn-xs" type="button">Copy</button>
+            <button id="btn-clear-logs" class="btn btn-ghost btn-xs" type="button">Clear</button>
+          </div>
+        </div>
+        <div id="console-output" class="console-output" role="log" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
