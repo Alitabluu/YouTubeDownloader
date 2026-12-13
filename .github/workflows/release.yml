@@ -51,17 +51,13 @@ jobs:
           if ($ascii -match [regex]::Escape($env:USERPROFILE)) {
             throw "Found USERPROFILE path inside release binary!"
           }
-          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
-          "$hash  yt-downloader.exe" | Set-Content -NoNewline -Path "target/release/SHA256SUMS.txt"
-          Write-Host "Verified clean binary. SHA256: $hash"
+          Write-Host "Verified clean binary."
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: yt-downloader-windows-x64
-          path: |
-            target/release/yt-downloader.exe
-            target/release/SHA256SUMS.txt
+          path: target/release/yt-downloader.exe
 
       - name: Create GitHub Release (on version tag)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -72,9 +68,9 @@ jobs:
           $tag = "${{ github.ref_name }}"
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag target/release/yt-downloader.exe target/release/SHA256SUMS.txt --clobber
+            gh release upload $tag target/release/yt-downloader.exe --clobber
           } else {
-            gh release create $tag target/release/yt-downloader.exe target/release/SHA256SUMS.txt `
+            gh release create $tag target/release/yt-downloader.exe `
               --title "YouTube & Media Downloader $tag" `
               --generate-notes
           }
