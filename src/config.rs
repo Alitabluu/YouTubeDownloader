@@ -1,43 +1,32 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DownloadMode {
+    #[default]
     Video,
     Audio,
 }
 
-impl Default for DownloadMode {
-    fn default() -> Self {
-        Self::Video
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioProfile {
+    #[default]
     Quality,
     Compatibility,
 }
 
-impl Default for AudioProfile {
-    fn default() -> Self {
-        Self::Quality
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
-    Dark,
-    Light,
-}
-
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::Dark
-    }
+    #[default]
+    #[serde(alias = "dark")]
+    Retro,
+    #[serde(alias = "light")]
+    Galaxy,
+    Frost,
+    Glass,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,7 +58,7 @@ impl Default for AppSettings {
             mode: DownloadMode::Video,
             audio_profile: AudioProfile::Quality,
             exact_cut: true,
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::Retro,
         }
     }
 }
@@ -77,7 +66,7 @@ impl Default for AppSettings {
 /// Base writable app data directory: `%LOCALAPPDATA%\YouTubeDownloader`
 pub fn app_data_dir() -> PathBuf {
     dirs::data_local_dir()
-        .unwrap_or_else(|| std::env::temp_dir())
+        .unwrap_or_else(std::env::temp_dir)
         .join("YouTubeDownloader")
 }
 
@@ -99,10 +88,10 @@ pub fn local_tool_search_dirs() -> Vec<PathBuf> {
     if let Some(ed) = exe_dir() {
         dirs_list.push(ed);
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        if !dirs_list.iter().any(|d| d == &cwd) {
-            dirs_list.push(cwd);
-        }
+    if let Ok(cwd) = std::env::current_dir()
+        && !dirs_list.iter().any(|d| d == &cwd)
+    {
+        dirs_list.push(cwd);
     }
     let td = tools_dir();
     if !dirs_list.iter().any(|d| d == &td) {

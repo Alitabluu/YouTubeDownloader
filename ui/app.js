@@ -7,13 +7,11 @@
   const state = {
     mode: "video",
     audioProfile: "quality",
-    theme: "dark",
+    theme: "retro",
     outputDir: "",
     exactCut: true,
     isDownloading: false,
     depsBusy: false,
-    appVersion: "",
-    appUpdateAvailable: null,
     lastOutputPath: null,
 
     // Media & Preview
@@ -22,9 +20,16 @@
     currentTime: 0,        // Live player playhead in seconds
     playerKind: "none",    // "none" | "youtube" | "html5-video" | "html5-audio"
     ytPlayer: null,
+    hlsPlayer: null,
     ytApiReady: false,
     ytApiLoading: false,
     ytPendingId: null,
+    ytPendingSeek: null,
+    ytPendingAutoPlay: false,
+    ytEmbedFailedId: null,
+    isInspecting: false,
+    html5RetryCount: 0,
+    html5ExpectedSrc: "",
     inspectSeq: 0,
 
     // Crop Range (in seconds when duration > 0)
@@ -50,10 +55,12 @@
     pillJs: $("pill-js"),
     btnInstallDeps: $("btn-install-deps"),
     btnUpdateYtDlp: $("btn-update-ytdlp"),
-    btnThemeToggle: $("btn-theme-toggle"),
-    themeIconSun: $("theme-icon-sun"),
-    themeIconMoon: $("theme-icon-moon"),
-    themeToggleLabel: $("theme-toggle-label"),
+    themeDropdown: $("theme-dropdown"),
+    btnThemeMenu: $("btn-theme-menu"),
+    themeTriggerDot: $("theme-trigger-dot"),
+    themeTriggerLabel: $("theme-trigger-label"),
+    themeMenu: $("theme-menu"),
+    themeOptions: Array.from(document.querySelectorAll(".theme-option")),
 
     urlInput: $("url-input"),
     btnClearUrl: $("btn-clear-url"),
@@ -266,13 +273,19 @@
   }
 
   function setMode(mode, persist = true) {
-    state.mode = mode === "audio" ? "audio" : "video";
+    const nextMode = mode === "audio" ? "audio" : "video";
+    const changed = nextMode !== state.mode;
+    state.mode = nextMode;
     const isAudio = state.mode === "audio";
     el.modeVideo.classList.toggle("active", !isAudio);
     el.modeAudio.classList.toggle("active", isAudio);
     el.audioProfileBar.classList.toggle("hidden", !isAudio);
     updateDownloadButtonLabel();
     if (persist) saveSettings();
+
+    if (changed && state.media && !state.isInspecting) {
+      mountPreviewForCurrentMode({ preserveTime: true });
+    }
   }
 
   function setAudioProfile(profile, persist = true) {
@@ -303,40 +316,58 @@
       : `Download ${base}`;
   }
 
+  const THEME_LABELS = {
+    retro: "Retro",
+    galaxy: "Galaxy",
+    frost: "Frost",
+    glass: "Glass",
+  };
+
+  function normalizeTheme(raw) {
+    if (raw === "galaxy" || raw === "light") return "galaxy";
+    if (raw === "frost") return "frost";
+    if (raw === "glass") return "glass";
+    return "retro";
+  }
+
+  function setThemeMenuOpen(open) {
+    el.themeMenu.classList.toggle("hidden", !open);
+    el.btnThemeMenu.setAttribute("aria-expanded", open ? "true" : "false");
+    el.themeDropdown.classList.toggle("open", open);
+  }
+
   function setTheme(theme, persist = true) {
-    state.theme = theme === "light" ? "light" : "dark";
-    const isLight = state.theme === "light";
-    if (isLight) {
-      document.documentElement.setAttribute("data-theme", "light");
-    } else {
+    const normalized = normalizeTheme(theme);
+    state.theme = normalized;
+    if (normalized === "retro") {
       document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", normalized);
     }
     try {
-      localStorage.setItem("ytdl_theme", state.theme);
+      localStorage.setItem("ytdl_theme", normalized);
     } catch {}
-    el.themeIconSun.classList.toggle("hidden", isLight);
-    el.themeIconMoon.classList.toggle("hidden", !isLight);
-    el.themeToggleLabel.textContent = isLight ? "Dark" : "Light";
-    el.btnThemeToggle.title = isLight
-      ? "Switch to Dark Retro theme"
-      : "Switch to Liquid Glass Light theme";
+    el.themeTriggerLabel.textContent = THEME_LABELS[normalized];
+    el.themeTriggerDot.className = `theme-dot dot-${normalized}`;
+    for (const opt of el.themeOptions) {
+      const isActive = opt.dataset.themeValue === normalized;
+      opt.classList.toggle("active", isActive);
+      opt.setAttribute("aria-selected", isActive ? "true" : "false");
+    }
     if (persist) saveSettings();
   }
 
   function renderAppUpdate(upd) {
     if (!upd) return;
     if (upd.current_version) {
-      state.appVersion = upd.current_version;
       el.appVersionTag.textContent = `v${upd.current_version}`;
     }
 
     if (upd.state === "update_available" && upd.latest_version) {
-      state.appUpdateAvailable = upd.latest_version;
       el.btnUpdateYtDlp.textContent = `Update (v${upd.latest_version})`;
       el.btnUpdateYtDlp.classList.add("btn-update-available");
       el.btnUpdateYtDlp.title = `App v${upd.latest_version} available! Click to open GitHub Releases and update yt-dlp`;
     } else {
-      state.appUpdateAvailable = null;
       el.btnUpdateYtDlp.textContent = "Update";
       el.btnUpdateYtDlp.classList.remove("btn-update-available");
       el.btnUpdateYtDlp.title = "Update yt-dlp and check for newer app releases";
@@ -373,8 +404,12 @@
       state.ytApiLoading = false;
       if (state.ytPendingId) {
         const id = state.ytPendingId;
+        const seek = state.ytPendingSeek;
+        const play = state.ytPendingAutoPlay;
         state.ytPendingId = null;
-        mountYouTubePlayer(id);
+        state.ytPendingSeek = null;
+        state.ytPendingAutoPlay = false;
+        mountYouTubePlayer(id, seek, play);
       }
     };
     const tag = document.createElement("script");
@@ -383,9 +418,16 @@
     document.head.appendChild(tag);
   }
 
-  function stopAndHideAllPlayers() {
+  function stopAndHideAllPlayers(keepMediaEl = null) {
     state.clipPlaying = false;
     el.btnPlayClip.textContent = "Play Clip";
+
+    if (state.hlsPlayer) {
+      try {
+        state.hlsPlayer.destroy();
+      } catch {}
+      state.hlsPlayer = null;
+    }
 
     if (state.ytPlayer) {
       try {
@@ -394,18 +436,30 @@
       } catch {}
       state.ytPlayer = null;
     }
+    state.ytPendingId = null;
+    state.ytPendingSeek = null;
+    state.ytPendingAutoPlay = false;
     el.ytPlayerHost.innerHTML = "";
     el.ytPlayerHost.classList.add("hidden");
 
-    el.html5Video.pause();
-    el.html5Video.removeAttribute("src");
-    el.html5Video.load();
-    el.html5Video.classList.add("hidden");
+    if (keepMediaEl !== el.html5Video) {
+      el.html5Video.pause();
+      if (el.html5Video.hasAttribute("src")) {
+        el.html5Video.removeAttribute("src");
+        el.html5Video.load();
+      }
+      el.html5Video.removeAttribute("poster");
+      el.html5Video.classList.add("hidden");
+    }
 
-    el.html5Audio.pause();
-    el.html5Audio.removeAttribute("src");
-    el.html5Audio.load();
-    el.html5AudioWrap.classList.add("hidden");
+    if (keepMediaEl !== el.html5Audio) {
+      el.html5Audio.pause();
+      if (el.html5Audio.hasAttribute("src")) {
+        el.html5Audio.removeAttribute("src");
+        el.html5Audio.load();
+      }
+      el.html5AudioWrap.classList.add("hidden");
+    }
 
     el.playerStage.classList.remove("audio-only");
     state.playerKind = "none";
@@ -418,9 +472,11 @@
     el.placeholderText.textContent = msg;
     el.previewSourceBadge.classList.add("hidden");
     el.btnSwitchPreview.classList.add("hidden");
+    updatePlaybackButtonsEnabled();
   }
 
-  function mountYouTubePlayer(videoId) {
+  function mountYouTubePlayer(videoId, seekToTime = null, autoPlay = false) {
+    const mountSeq = state.inspectSeq;
     stopAndHideAllPlayers();
     el.playerStage.classList.remove("empty");
     el.playerPlaceholder.classList.add("hidden");
@@ -433,6 +489,8 @@
 
     if (!state.ytApiReady) {
       state.ytPendingId = videoId;
+      state.ytPendingSeek = seekToTime;
+      state.ytPendingAutoPlay = autoPlay;
       ensureYouTubeApi();
       return;
     }
@@ -449,35 +507,86 @@
       },
       events: {
         onReady: (ev) => {
+          if (mountSeq !== state.inspectSeq) return;
           const d = ev.target.getDuration?.();
           if (Number.isFinite(d) && d > 0 && state.duration <= 0) {
             setMediaDuration(d);
           }
+          if (Number.isFinite(seekToTime) && seekToTime > 0) {
+            try {
+              ev.target.seekTo(seekToTime, true);
+            } catch {}
+          }
+          if (autoPlay) {
+            try {
+              ev.target.playVideo();
+            } catch {}
+          }
           updatePlaybackButtonsEnabled();
         },
         onError: (ev) => {
+          if (mountSeq !== state.inspectSeq) return;
           const code = ev.data;
+          state.ytEmbedFailedId = videoId;
           appendLog(
-            `YouTube embed returned error ${code} (embedding may be disabled by uploader). Falling back to direct stream preview if available.`,
+            `YouTube embed returned error ${code} (embedding disabled by uploader/copyright holder). Switching to direct stream preview...`,
             "warn"
           );
-          if (state.media?.preview_proxy_url) {
-            mountHtml5Player(state.media.preview_proxy_url, state.media.preview_is_audio_only, state.media.thumbnail);
-          } else {
-            showPlaceholder("YouTube embedding is disabled for this video. You can still type Start/End timestamps below to crop.");
-          }
+          // Defer player swap outside YouTube's synchronous onError stack so ytPlayer.destroy()
+          // and HTML5 <video> initialization never collide.
+          setTimeout(() => {
+            if (mountSeq !== state.inspectSeq) return;
+            if (state.media) {
+              mountPreviewForCurrentMode({ preferDirect: true });
+            } else if (state.isInspecting) {
+              showPlaceholder("YouTube embedding is disabled — loading direct video preview...");
+            } else {
+              showPlaceholder(
+                "YouTube embedding is disabled for this video. You can still type Start/End timestamps below to crop."
+              );
+            }
+          }, 0);
         },
       },
     });
   }
 
-  function mountHtml5Player(proxyUrl, isAudioOnly, thumbnailUrl) {
-    stopAndHideAllPlayers();
+  function applyInitialSeekAndPlay(mediaEl, seekToTime, autoPlay) {
+    const apply = () => {
+      if (Number.isFinite(seekToTime) && seekToTime > 0) {
+        try {
+          mediaEl.currentTime = clamp(seekToTime, 0, Math.max(state.duration, mediaEl.duration || 0));
+        } catch {}
+      }
+      if (autoPlay) {
+        mediaEl.play().catch(() => {});
+      }
+    };
+    if (mediaEl.readyState >= 1) {
+      apply();
+    } else {
+      mediaEl.addEventListener("loadedmetadata", apply, { once: true });
+    }
+  }
+
+  function mountHtml5Player(
+    proxyUrl,
+    isAudioOnly,
+    thumbnailUrl,
+    streamKind = "direct",
+    seekToTime = null,
+    autoPlay = false
+  ) {
+    const mountSeq = state.inspectSeq;
+    const targetEl = isAudioOnly ? el.html5Audio : el.html5Video;
+    stopAndHideAllPlayers(targetEl);
     el.playerStage.classList.remove("empty");
     el.playerPlaceholder.classList.add("hidden");
-    el.previewSourceBadge.textContent = isAudioOnly ? "Audio Stream" : "Direct Stream";
+    el.previewSourceBadge.textContent = isAudioOnly ? "Audio Stream" : "Direct Video";
     el.previewSourceBadge.classList.remove("hidden");
-    updateSwitchPreviewButton();
+
+    state.html5RetryCount = 0;
+    state.html5ExpectedSrc = proxyUrl;
 
     if (isAudioOnly) {
       state.playerKind = "html5-audio";
@@ -489,33 +598,164 @@
       } else {
         el.audioThumb.classList.add("hidden");
       }
-      el.html5Audio.src = proxyUrl;
-      el.html5Audio.load();
     } else {
       state.playerKind = "html5-video";
       el.html5Video.classList.remove("hidden");
-      if (thumbnailUrl) el.html5Video.poster = thumbnailUrl;
-      el.html5Video.src = proxyUrl;
-      el.html5Video.load();
+      if (thumbnailUrl) {
+        el.html5Video.poster = thumbnailUrl;
+      } else {
+        el.html5Video.removeAttribute("poster");
+      }
     }
+
+    targetEl.pause();
+
+    if (streamKind === "hls" && window.Hls && window.Hls.isSupported()) {
+      if (targetEl.hasAttribute("src")) {
+        targetEl.removeAttribute("src");
+        targetEl.load();
+      }
+      const hls = new window.Hls({
+        enableWorker: true,
+        capLevelToPlayerSize: true,
+        startLevel: -1,
+        maxBufferLength: 20,
+        maxMaxBufferLength: 40,
+      });
+      state.hlsPlayer = hls;
+      let recoveredNetwork = false;
+      let recoveredMedia = false;
+
+      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        if (mountSeq !== state.inspectSeq || state.hlsPlayer !== hls) return;
+        applyInitialSeekAndPlay(targetEl, seekToTime, autoPlay);
+        updatePlaybackButtonsEnabled();
+      });
+
+      hls.on(window.Hls.Events.ERROR, (_event, data) => {
+        if (mountSeq !== state.inspectSeq || state.hlsPlayer !== hls) return;
+        if (!data?.fatal) return;
+        if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && !recoveredNetwork) {
+          recoveredNetwork = true;
+          hls.startLoad();
+          return;
+        }
+        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
+          recoveredMedia = true;
+          hls.recoverMediaError();
+          return;
+        }
+        appendLog(
+          `Direct HLS preview encountered a playback error (${data.details || data.type}).`,
+          "warn"
+        );
+        if (!isAudioOnly && state.media?.preview_audio_url) {
+          appendLog("Falling back to audio stream preview.", "info");
+          mountHtml5Player(
+            state.media.preview_audio_url,
+            true,
+            state.media.thumbnail,
+            state.media.preview_audio_kind || "direct",
+            seekToTime,
+            autoPlay
+          );
+        }
+      });
+
+      hls.loadSource(proxyUrl);
+      hls.attachMedia(targetEl);
+    } else {
+      targetEl.src = proxyUrl;
+      targetEl.load();
+      applyInitialSeekAndPlay(targetEl, seekToTime, autoPlay);
+    }
+
+    updateSwitchPreviewButton();
     updatePlaybackButtonsEnabled();
   }
 
+  function isYouTubeEmbedAllowed(media) {
+    return (
+      Boolean(media?.youtube_id) &&
+      media?.playable_in_embed !== false &&
+      state.ytEmbedFailedId !== media?.youtube_id
+    );
+  }
+
+  function mountPreviewForCurrentMode({ preserveTime = false, preferDirect = false } = {}) {
+    const data = state.media;
+    if (!data) return;
+
+    const savedTime = preserveTime && state.playerKind !== "none" ? playerGetTime() : null;
+    const wasPlaying = preserveTime && state.playerKind !== "none" ? playerIsPlaying() : false;
+    const ytAllowed = isYouTubeEmbedAllowed(data);
+
+    const videoUrl = data.preview_video_url;
+    const videoKind = data.preview_video_kind || "direct";
+    const audioUrl = data.preview_audio_url;
+    const audioKind = data.preview_audio_kind || "direct";
+
+    if (state.mode === "audio") {
+      if (audioUrl) {
+        mountHtml5Player(audioUrl, true, data.thumbnail, audioKind, savedTime, wasPlaying);
+        return;
+      }
+      if (videoUrl && videoKind === "direct") {
+        // Chromium <audio> natively plays the audio track of direct MP4/WebM streams.
+        mountHtml5Player(videoUrl, true, data.thumbnail, "direct", savedTime, wasPlaying);
+        return;
+      }
+      if (videoUrl) {
+        mountHtml5Player(videoUrl, false, data.thumbnail, videoKind, savedTime, wasPlaying);
+        return;
+      }
+      if (ytAllowed) {
+        mountYouTubePlayer(data.youtube_id, savedTime, wasPlaying);
+        return;
+      }
+      showPlaceholder(
+        "No direct audio preview available for this link, but the timeline and Start/End crop inputs are ready."
+      );
+      return;
+    }
+
+    // Video mode
+    if (ytAllowed && !preferDirect) {
+      mountYouTubePlayer(data.youtube_id, savedTime, wasPlaying);
+      return;
+    }
+    if (videoUrl) {
+      mountHtml5Player(videoUrl, false, data.thumbnail, videoKind, savedTime, wasPlaying);
+      return;
+    }
+    if (audioUrl) {
+      mountHtml5Player(audioUrl, true, data.thumbnail, audioKind, savedTime, wasPlaying);
+      return;
+    }
+    showPlaceholder(
+      !ytAllowed && data.youtube_id
+        ? "YouTube embedding is disabled and no direct video preview is available, but Start/End crop inputs are ready."
+        : "No direct browser preview available for this site, but the timeline and Start/End crop inputs are ready."
+    );
+  }
+
   function updateSwitchPreviewButton() {
-    const hasBoth = Boolean(state.media?.youtube_id && state.media?.preview_proxy_url);
+    const ytAllowed = isYouTubeEmbedAllowed(state.media);
+    const hasDirectVideo = Boolean(state.media?.preview_video_url);
+    const hasBoth = state.mode === "video" && ytAllowed && hasDirectVideo;
     el.btnSwitchPreview.classList.toggle("hidden", !hasBoth);
     if (hasBoth) {
       el.btnSwitchPreview.textContent =
-        state.playerKind === "youtube" ? "Use Direct Stream" : "Use YouTube Embed";
+        state.playerKind === "youtube" ? "Use Direct Video" : "Use YouTube Embed";
     }
   }
 
   el.btnSwitchPreview.addEventListener("click", () => {
-    if (!state.media) return;
-    if (state.playerKind === "youtube" && state.media.preview_proxy_url) {
-      mountHtml5Player(state.media.preview_proxy_url, state.media.preview_is_audio_only, state.media.thumbnail);
-    } else if (state.media.youtube_id) {
-      mountYouTubePlayer(state.media.youtube_id);
+    if (!state.media || state.mode !== "video") return;
+    if (state.playerKind === "youtube" && state.media.preview_video_url) {
+      mountPreviewForCurrentMode({ preserveTime: true, preferDirect: true });
+    } else if (isYouTubeEmbedAllowed(state.media)) {
+      mountPreviewForCurrentMode({ preserveTime: true, preferDirect: false });
     }
   });
 
@@ -580,21 +820,43 @@
     return false;
   }
 
-  // Capture duration from HTML5 metadata if yt-dlp didn't know it
+  // Capture duration from HTML5 metadata if yt-dlp didn't know it, and recover from transient proxy errors
   for (const mediaEl of [el.html5Video, el.html5Audio]) {
     mediaEl.addEventListener("loadedmetadata", () => {
       if (Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 && state.duration <= 0) {
         setMediaDuration(mediaEl.duration);
       }
+      updatePlaybackButtonsEnabled();
+    });
+
+    mediaEl.addEventListener("error", () => {
+      if (state.hlsPlayer) return; // hls.js handles its own media/network errors
+      const currentSrc = mediaEl.getAttribute("src") || "";
+      if (!currentSrc || state.playerKind === "none") return;
+      const errSeq = state.inspectSeq;
+      if (state.html5RetryCount < 1 && state.html5ExpectedSrc) {
+        state.html5RetryCount++;
+        const retryUrl = `${state.html5ExpectedSrc}${state.html5ExpectedSrc.includes("?") ? "&" : "?"}retry=${state.html5RetryCount}`;
+        setTimeout(() => {
+          if (errSeq !== state.inspectSeq || state.playerKind === "none") return;
+          mediaEl.src = retryUrl;
+          mediaEl.load();
+        }, 350);
+        return;
+      }
+      const errCode = mediaEl.error ? mediaEl.error.code : "unknown";
+      appendLog(`Direct stream preview failed to load (media error ${errCode}). You can still crop and download.`, "warn");
     });
   }
 
-  // Live Playhead & Clip Loop Sync (~12fps)
+  // Live Playhead & Clip Loop Sync (~12fps; skips idle DOM mutations when paused)
   setInterval(() => {
     if (state.playerKind === "none") return;
     const now = playerGetTime();
-    state.currentTime = now;
-    renderPlayhead();
+    if (Math.abs(now - state.currentTime) >= 0.04) {
+      state.currentTime = now;
+      renderPlayhead();
+    }
 
     if (state.clipPlaying && state.duration > 0) {
       if (!playerIsPlaying()) {
@@ -752,7 +1014,10 @@
   // Pointer dragging for Start handle, End handle, Selection pan, and Track seek
   function setupTimelineDragging() {
     const MIN_GAP = 0.5;
+    const DRAG_DEADZONE_PX = 3;
     let dragMode = null; // "start" | "end" | "pan" | "seek"
+    let downX = 0;
+    let dragActive = false;
     let panOffset = 0;
     let panLen = 0;
 
@@ -766,18 +1031,22 @@
       if (state.duration <= 0) return;
       e.stopPropagation();
       dragMode = "start";
+      downX = e.clientX;
+      dragActive = false;
       el.handleStart.classList.add("dragging");
       el.handleStart.setPointerCapture(e.pointerId);
-      enableCrop(true);
+      playerSeekTo(state.clipStart);
     });
 
     el.handleEnd.addEventListener("pointerdown", (e) => {
       if (state.duration <= 0) return;
       e.stopPropagation();
       dragMode = "end";
+      downX = e.clientX;
+      dragActive = false;
       el.handleEnd.classList.add("dragging");
       el.handleEnd.setPointerCapture(e.pointerId);
-      enableCrop(true);
+      playerSeekTo(state.clipEnd);
     });
 
     el.timelineSelection.addEventListener("pointerdown", (e) => {
@@ -787,35 +1056,44 @@
       if (isFull) return;
       e.stopPropagation();
       dragMode = "pan";
+      downX = e.clientX;
+      dragActive = false;
       const clickT = timeFromClientX(e.clientX);
       panOffset = clickT - state.clipStart;
       panLen = state.clipEnd - state.clipStart;
       el.timelineSelection.setPointerCapture(e.pointerId);
-      enableCrop(true);
+      playerSeekTo(clickT);
     });
 
     el.timelineTrack.addEventListener("pointerdown", (e) => {
       if (state.duration <= 0 || dragMode) return;
       dragMode = "seek";
+      downX = e.clientX;
+      dragActive = true;
       el.timelineTrack.setPointerCapture(e.pointerId);
       playerSeekTo(timeFromClientX(e.clientX));
     });
 
     window.addEventListener("pointermove", (e) => {
       if (!dragMode || state.duration <= 0) return;
+      if (!dragActive && Math.abs(e.clientX - downX) < DRAG_DEADZONE_PX) return;
+      dragActive = true;
       const t = timeFromClientX(e.clientX);
 
       if (dragMode === "start") {
+        enableCrop(true);
         state.clipStart = clamp(t, 0, Math.max(0, state.clipEnd - MIN_GAP));
         syncInputsFromRange();
         renderTimeline();
         playerSeekTo(state.clipStart);
       } else if (dragMode === "end") {
+        enableCrop(true);
         state.clipEnd = clamp(t, Math.min(state.duration, state.clipStart + MIN_GAP), state.duration);
         syncInputsFromRange();
         renderTimeline();
         playerSeekTo(state.clipEnd);
       } else if (dragMode === "pan") {
+        enableCrop(true);
         const newStart = clamp(t - panOffset, 0, Math.max(0, state.duration - panLen));
         state.clipStart = Math.round(newStart * 10) / 10;
         state.clipEnd = Math.round((newStart + panLen) * 10) / 10;
@@ -832,6 +1110,7 @@
       el.handleStart.classList.remove("dragging");
       el.handleEnd.classList.remove("dragging");
       dragMode = null;
+      dragActive = false;
     });
   }
 
@@ -940,18 +1219,25 @@
     if (!url) return;
 
     const seq = ++state.inspectSeq;
+    state.media = null;
+    state.ytEmbedFailedId = null;
+    state.isInspecting = true;
     el.btnInspect.disabled = true;
     el.btnInspect.textContent = "Loading...";
     el.mediaTitle.textContent = "Fetching video info...";
     el.mediaSub.textContent = url;
     el.chaptersBar.classList.add("hidden");
 
-    // Instant YouTube preview while yt-dlp fetches full metadata + chapters!
-    const fastYtId = extractYoutubeId(url);
+    // Instant YouTube preview while yt-dlp fetches full metadata + chapters (Video mode only)!
+    const fastYtId = state.mode === "video" ? extractYoutubeId(url) : null;
     if (fastYtId) {
       mountYouTubePlayer(fastYtId);
     } else {
-      showPlaceholder("Inspecting media stream via yt-dlp...");
+      showPlaceholder(
+        state.mode === "audio"
+          ? "Inspecting audio stream via yt-dlp..."
+          : "Inspecting media stream via yt-dlp..."
+      );
     }
 
     try {
@@ -984,18 +1270,26 @@
       setMediaDuration(data.duration || 0);
       renderChapters(data.chapters || []);
 
-      if (data.youtube_id) {
-        if (state.playerKind !== "youtube" || fastYtId !== data.youtube_id) {
-          mountYouTubePlayer(data.youtube_id);
-        } else {
-          updateSwitchPreviewButton();
+      if (data.youtube_id && data.playable_in_embed === false && state.ytEmbedFailedId !== data.youtube_id) {
+        state.ytEmbedFailedId = data.youtube_id;
+        if (state.mode === "video") {
+          appendLog(
+            "YouTube embedding is disabled for this video — using direct video preview.",
+            "info"
+          );
         }
-      } else if (data.preview_proxy_url) {
-        mountHtml5Player(data.preview_proxy_url, data.preview_is_audio_only, data.thumbnail);
+      }
+
+      if (
+        state.mode === "video" &&
+        isYouTubeEmbedAllowed(data) &&
+        state.playerKind === "youtube" &&
+        fastYtId === data.youtube_id
+      ) {
+        // Fast YouTube embed is already mounted and playing smoothly; just refresh buttons.
+        updateSwitchPreviewButton();
       } else {
-        showPlaceholder(
-          "No direct browser preview available for this site, but the timeline and Start/End crop inputs are ready."
-        );
+        mountPreviewForCurrentMode();
       }
     } catch (err) {
       if (seq !== state.inspectSeq) return;
@@ -1004,6 +1298,7 @@
       appendLog(`Inspect error: ${err}`, "error");
     } finally {
       if (seq === state.inspectSeq) {
+        state.isInspecting = false;
         el.btnInspect.disabled = false;
         el.btnInspect.textContent = "Load Preview";
       }
@@ -1038,6 +1333,8 @@
     el.urlInput.value = "";
     el.btnClearUrl.classList.add("hidden");
     state.media = null;
+    state.ytEmbedFailedId = null;
+    state.isInspecting = false;
     state.inspectSeq++;
     setMediaDuration(0);
     renderChapters([]);
@@ -1134,11 +1431,19 @@
   el.btnRevealFile.addEventListener("click", async () => {
     const path = state.lastOutputPath || state.outputDir;
     if (!path) return;
-    await fetch("/api/open-path", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path, reveal_file: Boolean(state.lastOutputPath) }),
-    });
+    try {
+      const resp = await fetch("/api/open-path", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path, reveal_file: Boolean(state.lastOutputPath) }),
+      });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        appendLog(data.error || "Could not open file in Explorer.", "warn");
+      }
+    } catch (err) {
+      appendLog(`Could not open file in Explorer: ${err}`, "warn");
+    }
   });
 
   // Mode, Audio Profile, Theme & Folder Buttons
@@ -1149,8 +1454,30 @@
   el.audioProfileSwitch.addEventListener("click", () => {
     setAudioProfile(state.audioProfile === "quality" ? "compatibility" : "quality");
   });
-  el.btnThemeToggle.addEventListener("click", () => {
-    setTheme(state.theme === "light" ? "dark" : "light");
+  el.btnThemeMenu.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const isOpen = !el.themeMenu.classList.contains("hidden");
+    setThemeMenuOpen(!isOpen);
+  });
+
+  for (const opt of el.themeOptions) {
+    opt.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setTheme(opt.dataset.themeValue || "retro");
+      setThemeMenuOpen(false);
+    });
+  }
+
+  document.addEventListener("click", (e) => {
+    if (!el.themeDropdown.contains(e.target)) {
+      setThemeMenuOpen(false);
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      setThemeMenuOpen(false);
+    }
   });
 
   el.btnBrowse.addEventListener("click", async () => {
@@ -1164,11 +1491,19 @@
 
   el.btnOpenFolder.addEventListener("click", async () => {
     if (!state.outputDir) return;
-    await fetch("/api/open-path", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: state.outputDir, reveal_file: false }),
-    });
+    try {
+      const resp = await fetch("/api/open-path", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: state.outputDir, reveal_file: false }),
+      });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        appendLog(data.error || "Could not open folder in Explorer.", "warn");
+      }
+    } catch (err) {
+      appendLog(`Could not open folder in Explorer: ${err}`, "warn");
+    }
   });
 
   el.btnInstallDeps.addEventListener("click", async () => {
@@ -1272,13 +1607,12 @@
       el.outputDirInput.value = state.outputDir;
       state.exactCut = data.settings.exact_cut !== false;
       el.exactCut.checked = state.exactCut;
-      setTheme(data.settings.theme || "dark", false);
+      setTheme(data.settings.theme || "retro", false);
       setAudioProfile(data.settings.audio_profile || "quality", false);
       setMode(data.settings.mode || "video", false);
       renderDeps(data.deps);
 
       if (data.app_version) {
-        state.appVersion = data.app_version;
         el.appVersionTag.textContent = `v${data.app_version}`;
       }
       if (data.app_update) {

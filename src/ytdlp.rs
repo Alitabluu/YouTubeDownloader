@@ -15,12 +15,25 @@ pub struct ChapterInfo {
     pub end_time: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewStreamKind {
+    Direct,
+    Hls,
+}
+
 #[derive(Debug, Clone)]
 pub struct PreviewStreamSource {
     pub url: String,
     pub headers: HashMap<String, String>,
     pub mime_type: String,
-    pub is_audio_only: bool,
+    pub kind: PreviewStreamKind,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PreviewCandidateSet {
+    pub video: Vec<PreviewStreamSource>,
+    pub audio: Vec<PreviewStreamSource>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,10 +45,13 @@ pub struct MediaInfo {
     pub thumbnail: Option<String>,
     pub extractor: Option<String>,
     pub youtube_id: Option<String>,
+    pub playable_in_embed: Option<bool>,
     pub is_live: bool,
     pub chapters: Vec<ChapterInfo>,
-    pub preview_proxy_url: Option<String>,
-    pub preview_is_audio_only: bool,
+    pub preview_video_url: Option<String>,
+    pub preview_video_kind: Option<PreviewStreamKind>,
+    pub preview_audio_url: Option<String>,
+    pub preview_audio_kind: Option<PreviewStreamKind>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -167,14 +183,14 @@ pub fn normalize_crop(crop: &CropRequest) -> Result<Option<NormalizedCrop>, Stri
         Some(parse_timestamp(end_str)?)
     };
 
-    if let Some(end) = end_secs {
-        if end <= start_secs {
-            return Err(format!(
-                "End timestamp ({}) must be greater than start timestamp ({}).",
-                format_ytdlp_timestamp(end),
-                format_ytdlp_timestamp(start_secs)
-            ));
-        }
+    if let Some(end) = end_secs
+        && end <= start_secs
+    {
+        return Err(format!(
+            "End timestamp ({}) must be greater than start timestamp ({}).",
+            format_ytdlp_timestamp(end),
+            format_ytdlp_timestamp(start_secs)
+        ));
     }
 
     let start_fmt = format_ytdlp_timestamp(start_secs);
@@ -272,34 +288,7 @@ pub fn extract_youtube_id(url: &str) -> Option<String> {
         return None;
     }
 
-    // youtu.be/<id>
-    if let Some(idx) = lower.find("youtu.be/") {
-        let rest = &trimmed[idx + 9..];
-        let id: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
-        if id.len() == 11 {
-            return Some(id);
-        }
-    }
-
-    // /shorts/<id>, /embed/<id>, /live/<id>
-    for marker in ["/shorts/", "/embed/", "/live/"] {
-        if let Some(idx) = lower.find(marker) {
-            let rest = &trimmed[idx + marker.len()..];
-            let id: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .collect();
-            if id.len() == 11 {
-                return Some(id);
-            }
-        }
-    }
-
-    // ?v=<id> or &v=<id>
-    for marker in ["?v=", "&v="] {
+    for marker in ["youtu.be/", "/shorts/", "/embed/", "/live/", "?v=", "&v="] {
         if let Some(idx) = lower.find(marker) {
             let rest = &trimmed[idx + marker.len()..];
             let id: String = rest
@@ -315,14 +304,35 @@ pub fn extract_youtube_id(url: &str) -> Option<String> {
     None
 }
 
-/// Picks a browser-playable preview stream from `yt-dlp --dump-json` output.
-fn pick_preview_stream(json: &serde_json::Value) -> Option<PreviewStreamSource> {
+/// Returns ranked browser-playable preview stream candidates split into Video and Audio lists
+/// from `yt-dlp --dump-json` output.
+///
+/// Video candidates prefer direct progressive A/V first (non-TVHTML5 before TVHTML5), then HLS
+/// master manifests (`manifest_url`) / HLS video playlists so embed-blocked YouTube videos (where
+/// TVHTML5 progressive MP4 returns 403) still play full video+audio via HLS.
+/// Audio candidates prefer direct audio streams (non-TVHTML5 before TVHTML5), then HLS audio.
+fn pick_preview_candidates(json: &serde_json::Value) -> PreviewCandidateSet {
     let top_headers = extract_headers(json.get("http_headers"));
+    let mut result = PreviewCandidateSet::default();
+
+    let push_unique = |list: &mut Vec<PreviewStreamSource>, src: PreviewStreamSource| {
+        if !list.iter().any(|c| c.url == src.url && c.kind == src.kind) {
+            list.push(src);
+        }
+    };
 
     if let Some(formats) = json.get("formats").and_then(|v| v.as_array()) {
-        // Prefer progressive HTTP(S) MP4/WebM with both video and audio around 360p-720p for snappy scrubbing.
-        let mut best_av: Option<(i64, PreviewStreamSource)> = None;
-        let mut best_audio: Option<(i64, PreviewStreamSource)> = None;
+        // Direct progressive A/V and direct audio-only (non-TVHTML5 preferred over TVHTML5).
+        let mut best_av_preferred: Option<(i64, PreviewStreamSource)> = None;
+        let mut best_av_tv: Option<(i64, PreviewStreamSource)> = None;
+        let mut best_audio_preferred: Option<(i64, PreviewStreamSource)> = None;
+        let mut best_audio_tv: Option<(i64, PreviewStreamSource)> = None;
+
+        // HLS fallbacks (critical for YouTube videos where TVHTML5 direct URLs return HTTP 403,
+        // and for HLS-only platforms like Twitch/Vimeo/X).
+        let mut best_hls_master: Option<PreviewStreamSource> = None;
+        let mut best_hls_video_variant: Option<(i64, PreviewStreamSource)> = None;
+        let mut best_hls_audio: Option<(i64, PreviewStreamSource)> = None;
 
         for fmt in formats {
             let Some(url) = fmt.get("url").and_then(|v| v.as_str()) else {
@@ -332,18 +342,17 @@ fn pick_preview_stream(json: &serde_json::Value) -> Option<PreviewStreamSource> 
                 .get("protocol")
                 .and_then(|v| v.as_str())
                 .unwrap_or("https");
-            if protocol != "https" && protocol != "http" {
-                continue;
-            }
-            if url.contains(".m3u8") || url.contains(".mpd") {
+            let ext = fmt.get("ext").and_then(|v| v.as_str()).unwrap_or("");
+            if ext == "mhtml" || protocol == "mhtml" {
                 continue;
             }
 
-            let ext = fmt.get("ext").and_then(|v| v.as_str()).unwrap_or("");
             let vcodec = fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
             let acodec = fmt.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
             let height = fmt.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
             let abr = fmt.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+            let tbr = fmt.get("tbr").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+            let format_id = fmt.get("format_id").and_then(|v| v.as_str()).unwrap_or("");
 
             let mut headers = top_headers.clone();
             for (k, v) in extract_headers(fmt.get("http_headers")) {
@@ -352,10 +361,91 @@ fn pick_preview_stream(json: &serde_json::Value) -> Option<PreviewStreamSource> 
 
             let has_video = !vcodec.is_empty() && vcodec != "none";
             let has_audio = !acodec.is_empty() && acodec != "none";
+            let is_hls = protocol.contains("m3u8") || url.contains(".m3u8");
+
+            if is_hls {
+                if has_video {
+                    // Master HLS manifest links both video variants AND audio tracks together.
+                    if best_hls_master.is_none()
+                        && let Some(m_url) = fmt
+                            .get("manifest_url")
+                            .and_then(|v| v.as_str())
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    {
+                        best_hls_master = Some(PreviewStreamSource {
+                            url: m_url.to_string(),
+                            headers: headers.clone(),
+                            mime_type: "application/vnd.apple.mpegurl".to_string(),
+                            kind: PreviewStreamKind::Hls,
+                        });
+                    }
+
+                    // Fallback single HLS video playlist (useful on sites without manifest_url).
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        let mut score: i64 = if vcodec.starts_with("avc1") { 1000 } else { 300 };
+                        if has_audio {
+                            score += 500;
+                        }
+                        if (360..=720).contains(&height) {
+                            score += height;
+                        } else if height > 720 {
+                            score += 720 - ((height - 720) / 4);
+                        } else {
+                            score += height;
+                        }
+                        if best_hls_video_variant
+                            .as_ref()
+                            .is_none_or(|(best_s, _)| score > *best_s)
+                        {
+                            best_hls_video_variant = Some((
+                                score,
+                                PreviewStreamSource {
+                                    url: url.to_string(),
+                                    headers,
+                                    mime_type: "application/vnd.apple.mpegurl".to_string(),
+                                    kind: PreviewStreamKind::Hls,
+                                },
+                            ));
+                        }
+                    }
+                } else if height == 0 && (url.starts_with("http://") || url.starts_with("https://"))
+                {
+                    // HLS audio-only media playlist (e.g. YouTube itags 234 / 233).
+                    let mut score = abr.max(tbr);
+                    if format_id == "234" {
+                        score += 500;
+                    } else if has_audio {
+                        score += 100;
+                    }
+                    if best_hls_audio
+                        .as_ref()
+                        .is_none_or(|(best_s, _)| score > *best_s)
+                    {
+                        best_hls_audio = Some((
+                            score,
+                            PreviewStreamSource {
+                                url: url.to_string(),
+                                headers,
+                                mime_type: "application/vnd.apple.mpegurl".to_string(),
+                                kind: PreviewStreamKind::Hls,
+                            },
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            if protocol != "https" && protocol != "http" {
+                continue;
+            }
+            if url.contains(".mpd") {
+                continue;
+            }
+
+            let is_tv_client = url.contains("c=TVHTML5");
 
             if has_video && has_audio && matches!(ext, "mp4" | "webm") {
                 let mut score: i64 = if ext == "mp4" { 1000 } else { 500 };
-                // Prefer 480p-720p for fast loading + smooth seeking; still accept 360p or 1080p.
                 if (360..=720).contains(&height) {
                     score += height;
                 } else if height > 720 {
@@ -368,18 +458,26 @@ fn pick_preview_stream(json: &serde_json::Value) -> Option<PreviewStreamSource> 
                 } else {
                     "video/mp4".to_string()
                 };
-                if best_av.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
-                    best_av = Some((
+                let slot = if is_tv_client {
+                    &mut best_av_tv
+                } else {
+                    &mut best_av_preferred
+                };
+                if slot.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
+                    *slot = Some((
                         score,
                         PreviewStreamSource {
                             url: url.to_string(),
                             headers,
                             mime_type,
-                            is_audio_only: false,
+                            kind: PreviewStreamKind::Direct,
                         },
                     ));
                 }
-            } else if !has_video && has_audio && matches!(ext, "m4a" | "mp4" | "mp3" | "webm" | "ogg" | "opus") {
+            } else if !has_video
+                && has_audio
+                && matches!(ext, "m4a" | "mp4" | "mp3" | "webm" | "ogg" | "opus")
+            {
                 let mut score = abr;
                 if ext == "m4a" || ext == "mp3" {
                     score += 200;
@@ -391,37 +489,67 @@ fn pick_preview_stream(json: &serde_json::Value) -> Option<PreviewStreamSource> 
                     _ => "audio/mp4",
                 }
                 .to_string();
-                if best_audio.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
-                    best_audio = Some((
+                let slot = if is_tv_client {
+                    &mut best_audio_tv
+                } else {
+                    &mut best_audio_preferred
+                };
+                if slot.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
+                    *slot = Some((
                         score,
                         PreviewStreamSource {
                             url: url.to_string(),
                             headers,
                             mime_type,
-                            is_audio_only: true,
+                            kind: PreviewStreamKind::Direct,
                         },
                     ));
                 }
             }
         }
 
-        if let Some((_, av)) = best_av {
-            return Some(av);
+        // Ranked Video candidates: direct non-TV -> direct TV -> HLS master -> HLS variant
+        for src in [
+            best_av_preferred.map(|(_, s)| s),
+            best_av_tv.map(|(_, s)| s),
+            best_hls_master,
+            best_hls_video_variant.map(|(_, s)| s),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_unique(&mut result.video, src);
         }
-        if let Some((_, audio)) = best_audio {
-            return Some(audio);
+
+        // Ranked Audio candidates: direct non-TV -> direct TV -> HLS audio
+        for src in [
+            best_audio_preferred.map(|(_, s)| s),
+            best_audio_tv.map(|(_, s)| s),
+            best_hls_audio.map(|(_, s)| s),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_unique(&mut result.audio, src);
         }
     }
 
-    // Fallback to top-level direct URL if present and HTTP(S)
-    if let Some(url) = json.get("url").and_then(|v| v.as_str()) {
-        if (url.starts_with("http://") || url.starts_with("https://"))
-            && !url.contains(".m3u8")
-            && !url.contains(".mpd")
-        {
-            let ext = json.get("ext").and_then(|v| v.as_str()).unwrap_or("mp4");
-            let is_audio_only = matches!(ext, "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus");
-            let mime_type = match ext {
+    // Fallback to top-level direct or HLS URL if present
+    if let Some(url) = json.get("url").and_then(|v| v.as_str())
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.contains(".mpd")
+    {
+        let ext = json.get("ext").and_then(|v| v.as_str()).unwrap_or("mp4");
+        let protocol = json
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https");
+        let is_hls = protocol.contains("m3u8") || url.contains(".m3u8");
+        let is_audio_only = matches!(ext, "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus");
+        let mime_type = if is_hls {
+            "application/vnd.apple.mpegurl".to_string()
+        } else {
+            match ext {
                 "mp3" => "audio/mpeg",
                 "m4a" => "audio/mp4",
                 "wav" => "audio/wav",
@@ -430,17 +558,26 @@ fn pick_preview_stream(json: &serde_json::Value) -> Option<PreviewStreamSource> 
                 "webm" => "video/webm",
                 _ => "video/mp4",
             }
-            .to_string();
-            return Some(PreviewStreamSource {
-                url: url.to_string(),
-                headers: top_headers,
-                mime_type,
-                is_audio_only,
-            });
+            .to_string()
+        };
+        let src = PreviewStreamSource {
+            url: url.to_string(),
+            headers: top_headers,
+            mime_type,
+            kind: if is_hls {
+                PreviewStreamKind::Hls
+            } else {
+                PreviewStreamKind::Direct
+            },
+        };
+        if is_audio_only {
+            push_unique(&mut result.audio, src);
+        } else {
+            push_unique(&mut result.video, src);
         }
     }
 
-    None
+    result
 }
 
 fn extract_headers(val: Option<&serde_json::Value>) -> HashMap<String, String> {
@@ -459,7 +596,7 @@ fn extract_headers(val: Option<&serde_json::Value>) -> HashMap<String, String> {
 pub async fn inspect_url(
     yt_dlp: &Path,
     url: &str,
-) -> Result<(MediaInfo, Option<PreviewStreamSource>), String> {
+) -> Result<(MediaInfo, PreviewCandidateSet), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("Please enter a URL.".into());
@@ -522,6 +659,7 @@ pub async fn inspect_url(
         .get("is_live")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let playable_in_embed = json.get("playable_in_embed").and_then(|v| v.as_bool());
 
     let youtube_id = {
         let is_yt = extractor
@@ -557,8 +695,7 @@ pub async fn inspect_url(
         })
         .unwrap_or_default();
 
-    let preview = pick_preview_stream(&json);
-    let preview_is_audio_only = preview.as_ref().is_some_and(|p| p.is_audio_only);
+    let preview_candidates = pick_preview_candidates(&json);
 
     let info = MediaInfo {
         url: json
@@ -572,13 +709,16 @@ pub async fn inspect_url(
         thumbnail,
         extractor,
         youtube_id,
+        playable_in_embed,
         is_live,
         chapters,
-        preview_proxy_url: None,
-        preview_is_audio_only,
+        preview_video_url: None,
+        preview_video_kind: None,
+        preview_audio_url: None,
+        preview_audio_kind: None,
     };
 
-    Ok((info, preview))
+    Ok((info, preview_candidates))
 }
 
 /// Parses a single yt-dlp / ffmpeg output line into a progress update if applicable.
@@ -684,6 +824,8 @@ pub fn parse_output_path(line: &str, output_dir: &str) -> Option<String> {
 
     let candidate = if let Some(rest) = trimmed.strip_prefix("[ExtractAudio] Destination: ") {
         Some(rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("[ExtractAudio] Not converting audio ") {
+        rest.split(';').next().map(|s| s.trim().trim_matches('"'))
     } else if let Some(rest) = trimmed.strip_prefix("[download] Destination: ") {
         Some(rest.trim())
     } else if let Some(rest) = trimmed.strip_prefix("[Merger] Merging formats into \"") {
@@ -691,6 +833,14 @@ pub fn parse_output_path(line: &str, output_dir: &str) -> Option<String> {
     } else if let Some(rest) = trimmed.strip_prefix("[VideoRemuxer] Remuxing video from ") {
         // Format: `[VideoRemuxer] Remuxing video from "a.webm" to "a.mp4"` or without quotes
         rest.rsplit(" to ").next().map(|s| s.trim().trim_matches('"'))
+    } else if let Some(rest) = trimmed.strip_prefix("[VideoRemuxer] Not remuxing media file \"") {
+        rest.split('"').next().map(|s| s.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("[Metadata] Adding metadata to \"") {
+        rest.strip_suffix('"')
+    } else if trimmed.starts_with("[EmbedThumbnail]")
+        && let Some(idx) = trimmed.find("Adding thumbnail to \"")
+    {
+        trimmed[idx + "Adding thumbnail to \"".len()..].strip_suffix('"')
     } else if let Some(rest) = trimmed.strip_prefix("[download] ") {
         rest.strip_suffix(" has already been downloaded")
             .map(|s| s.trim())
@@ -1046,5 +1196,114 @@ mod tests {
         assert!(args.contains(&"-t".to_string()));
         assert!(args.contains(&"00:01:30".to_string()));
         assert!(args.contains(&"libmp3lame".to_string()));
+    }
+
+    #[test]
+    fn test_pick_preview_candidates_ranks_fallback_streams() {
+        let sample = serde_json::json!({
+            "formats": [
+                {
+                    "format_id": "18",
+                    "protocol": "https",
+                    "ext": "mp4",
+                    "height": 360,
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "url": "https://example.googlevideo.com/videoplayback?itag=18&c=TVHTML5"
+                },
+                {
+                    "format_id": "231",
+                    "protocol": "m3u8_native",
+                    "ext": "mp4",
+                    "height": 480,
+                    "vcodec": "avc1.4D401F",
+                    "acodec": "none",
+                    "manifest_url": "https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8",
+                    "url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/231/index.m3u8"
+                },
+                {
+                    "format_id": "234",
+                    "protocol": "m3u8_native",
+                    "ext": "mp4",
+                    "vcodec": "none",
+                    "acodec": null,
+                    "url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8"
+                },
+                {
+                    "format_id": "139",
+                    "protocol": "https",
+                    "ext": "m4a",
+                    "abr": 48.0,
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.5",
+                    "url": "https://example.googlevideo.com/videoplayback?itag=139&c=VISIONOS"
+                },
+                {
+                    "format_id": "140",
+                    "protocol": "https",
+                    "ext": "m4a",
+                    "abr": 128.0,
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "url": "https://example.googlevideo.com/videoplayback?itag=140&c=TVHTML5"
+                }
+            ]
+        });
+
+        let cands = pick_preview_candidates(&sample);
+        // Video candidates: direct itag 18 -> HLS master manifest -> HLS variant
+        assert_eq!(cands.video.len(), 3);
+        assert_eq!(cands.video[0].kind, PreviewStreamKind::Direct);
+        assert!(cands.video[0].url.contains("itag=18"));
+        assert_eq!(cands.video[1].kind, PreviewStreamKind::Hls);
+        assert!(cands.video[1].url.contains("hls_variant"));
+        assert_eq!(cands.video[2].kind, PreviewStreamKind::Hls);
+        assert!(cands.video[2].url.contains("itag/231"));
+
+        // Audio candidates: direct VISIONOS -> direct TVHTML5 -> HLS audio 234
+        assert_eq!(cands.audio.len(), 3);
+        assert_eq!(cands.audio[0].kind, PreviewStreamKind::Direct);
+        assert!(cands.audio[0].url.contains("c=VISIONOS"));
+        assert_eq!(cands.audio[1].kind, PreviewStreamKind::Direct);
+        assert!(cands.audio[1].url.contains("c=TVHTML5"));
+        assert_eq!(cands.audio[2].kind, PreviewStreamKind::Hls);
+        assert!(cands.audio[2].url.contains("itag/234"));
+    }
+
+    #[test]
+    fn test_parse_output_path_variants() {
+        let dir = r"C:\Users\demo\Music";
+        assert_eq!(
+            parse_output_path(
+                r#"[EmbedThumbnail] ffmpeg: Adding thumbnail to "C:\Users\demo\Music\aespa - Hold On Tight [abc].mp4""#,
+                dir
+            )
+            .as_deref(),
+            Some(r"C:\Users\demo\Music\aespa - Hold On Tight [abc].mp4")
+        );
+        assert_eq!(
+            parse_output_path(
+                r#"[Metadata] Adding metadata to "C:\Users\demo\Music\track.opus""#,
+                dir
+            )
+            .as_deref(),
+            Some(r"C:\Users\demo\Music\track.opus")
+        );
+        assert_eq!(
+            parse_output_path(
+                r#"[VideoRemuxer] Not remuxing media file "C:\Users\demo\Music\clip.mp4"; already is in target format mp4"#,
+                dir
+            )
+            .as_deref(),
+            Some(r"C:\Users\demo\Music\clip.mp4")
+        );
+        assert_eq!(
+            parse_output_path(
+                r#"[ExtractAudio] Not converting audio C:\Users\demo\Music\song.m4a; the file is already in a target format"#,
+                dir
+            )
+            .as_deref(),
+            Some(r"C:\Users\demo\Music\song.m4a")
+        );
     }
 }

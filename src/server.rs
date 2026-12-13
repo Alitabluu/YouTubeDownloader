@@ -1,12 +1,12 @@
-use crate::config::{AppSettings, enriched_path_env, load_settings, save_settings};
+use crate::config::{AppSettings, ThemeMode, enriched_path_env, load_settings, save_settings};
 use crate::deps::{DependencyStatus, ensure_dependencies, find_executable, probe_dependencies, run_yt_dlp_update};
 use crate::updater::{
     AppUpdateStatus, CURRENT_VERSION, GITHUB_REPO, fetch_latest_release, is_newer_version,
 };
 use crate::ytdlp::{
-    DownloadRequest, MediaInfo, PreviewStreamSource, ProgressUpdate, build_download_args,
-    build_local_trim_args, inspect_url, is_ffmpeg_remote_http_error, kill_process_tree,
-    normalize_crop, parse_output_path, parse_progress_line, stream_lines_cr_lf,
+    DownloadRequest, MediaInfo, PreviewStreamKind, PreviewStreamSource, ProgressUpdate,
+    build_download_args, build_local_trim_args, inspect_url, is_ffmpeg_remote_http_error,
+    kill_process_tree, normalize_crop, parse_output_path, parse_progress_line, stream_lines_cr_lf,
 };
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +34,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 const APP_JS: &str = include_str!("../ui/app.js");
+const HLS_JS: &str = include_str!("../ui/hls.min.js");
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -79,13 +80,80 @@ pub struct ActiveProcess {
     pub cancelled: bool,
 }
 
+pub struct HlsSession {
+    pub root_url: String,
+    pub headers: HashMap<String, String>,
+    pub url_to_id: HashMap<String, String>,
+    pub id_to_url: HashMap<String, String>,
+    pub next_id: u64,
+}
+
+impl HlsSession {
+    fn new(root_url: String, headers: HashMap<String, String>) -> Self {
+        Self {
+            root_url,
+            headers,
+            url_to_id: HashMap::new(),
+            id_to_url: HashMap::new(),
+            next_id: 1,
+        }
+    }
+
+    fn register_url(&mut self, resolved_url: String) -> String {
+        if let Some(existing) = self.url_to_id.get(&resolved_url) {
+            return existing.clone();
+        }
+        let id = self.next_id.to_string();
+        self.next_id += 1;
+        self.url_to_id.insert(resolved_url.clone(), id.clone());
+        self.id_to_url.insert(id.clone(), resolved_url);
+        id
+    }
+}
+
+type ThemeHandler = Arc<dyn Fn(ThemeMode) + Send + Sync>;
+
+/// Bounded FIFO map so registering a new preview stream evicts only the oldest entry
+/// instead of clearing the entire cache (and wiping a sibling video/audio token).
+pub struct BoundedCache<V> {
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl<V: Clone> BoundedCache<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(capacity),
+            order: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        while self.order.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+
+    fn get(&self, key: &str) -> Option<V> {
+        self.map.get(key).cloned()
+    }
+}
+
 pub struct AppState {
     pub settings: RwLock<AppSettings>,
     pub deps_busy: RwLock<bool>,
     pub app_update: std::sync::RwLock<AppUpdateStatus>,
     pub app_update_busy: AtomicBool,
+    theme_handler: std::sync::RwLock<Option<ThemeHandler>>,
     pub active_job: Mutex<Option<ActiveProcess>>,
-    pub preview_streams: RwLock<HashMap<String, PreviewStreamSource>>,
+    pub preview_streams: RwLock<BoundedCache<PreviewStreamSource>>,
+    pub hls_sessions: RwLock<BoundedCache<Arc<Mutex<HlsSession>>>>,
     pub events_tx: broadcast::Sender<ServerEvent>,
     pub http_client: reqwest::Client,
 }
@@ -103,11 +171,30 @@ impl AppState {
             deps_busy: RwLock::new(false),
             app_update: std::sync::RwLock::new(AppUpdateStatus::checking()),
             app_update_busy: AtomicBool::new(false),
+            theme_handler: std::sync::RwLock::new(None),
             active_job: Mutex::new(None),
-            preview_streams: RwLock::new(HashMap::new()),
+            preview_streams: RwLock::new(BoundedCache::new(16)),
+            hls_sessions: RwLock::new(BoundedCache::new(12)),
             events_tx,
             http_client,
         })
+    }
+
+    pub fn set_theme_handler<F>(&self, handler: F)
+    where
+        F: Fn(ThemeMode) + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.theme_handler.write() {
+            *guard = Some(Arc::new(handler));
+        }
+    }
+
+    pub fn notify_theme_changed(&self, theme: ThemeMode) {
+        if let Ok(guard) = self.theme_handler.read()
+            && let Some(ref handler) = *guard
+        {
+            handler(theme);
+        }
     }
 
     pub fn get_app_update(&self) -> AppUpdateStatus {
@@ -141,15 +228,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(serve_index))
         .route("/style.css", get(serve_css))
         .route("/app.js", get(serve_js))
+        .route("/hls.min.js", get(serve_hls_js))
         .route("/api/state", get(api_get_state))
         .route("/api/settings", post(api_save_settings))
         .route("/api/pick-folder", post(api_pick_folder))
         .route("/api/open-path", post(api_open_path))
-        .route("/api/open-url", post(api_open_url))
         .route("/api/deps/bootstrap", post(api_bootstrap_deps))
         .route("/api/deps/update", post(api_update_ytdlp))
         .route("/api/inspect", post(api_inspect))
         .route("/api/proxy-media/{token}", get(api_proxy_media))
+        .route("/api/proxy-hls/{token}/master.m3u8", get(api_proxy_hls_master))
+        .route("/api/proxy-hls/{token}/item/{item_id}", get(api_proxy_hls_item))
         .route("/api/download", post(api_start_download))
         .route("/api/download/cancel", post(api_cancel_download))
         .route("/api/events", get(api_events))
@@ -174,6 +263,13 @@ async fn serve_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
         APP_JS,
+    )
+}
+
+async fn serve_hls_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        HLS_JS,
     )
 }
 
@@ -215,7 +311,11 @@ async fn api_save_settings(
     if let Err(e) = save_settings(&payload) {
         return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e));
     }
+    let prev_theme = state.settings.read().await.theme;
     *state.settings.write().await = payload.clone();
+    if payload.theme != prev_theme {
+        state.notify_theme_changed(payload.theme);
+    }
     Ok(Json(payload))
 }
 
@@ -256,6 +356,77 @@ struct OpenPathRequest {
     reveal_file: bool,
 }
 
+#[cfg(windows)]
+fn normalize_windows_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+/// Opens Windows Explorer with `file_path` highlighted using the native Win32 Shell API
+/// (`SHOpenFolderAndSelectItems`), which handles spaces, commas, brackets, and Unicode
+/// reliably without `explorer.exe` command-line quoting issues. Falls back to
+/// `explorer.exe /select,"<path>"` via `raw_arg` if Shell initialization fails.
+#[cfg(windows)]
+fn reveal_file_in_explorer(file_path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+        fn ILFree(pidl: *mut c_void);
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+    let normalized = normalize_windows_path(file_path);
+    let wide: Vec<u16> = std::ffi::OsStr::new(&normalized)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let shell_ok = unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let should_uninit = hr_init >= 0; // S_OK (0) or S_FALSE (1)
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        let ok = if !pidl.is_null() {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            hr >= 0
+        } else {
+            false
+        };
+        if should_uninit {
+            CoUninitialize();
+        }
+        ok
+    };
+
+    if shell_ok {
+        return Ok(());
+    }
+
+    let safe_path = normalized.replace('"', "");
+    std::process::Command::new("explorer")
+        .raw_arg(format!("/select,\"{safe_path}\""))
+        .spawn()
+        .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+    Ok(())
+}
+
 async fn api_open_path(
     Json(req): Json<OpenPathRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
@@ -263,38 +434,47 @@ async fn api_open_path(
     if trimmed.is_empty() {
         return Err(err_json(StatusCode::BAD_REQUEST, "Path is empty."));
     }
-    let path = Path::new(trimmed);
-    if !path.exists() {
+    let path = PathBuf::from(trimmed);
+    let target = if path.exists() {
+        path
+    } else if req.reveal_file
+        && let Some(parent) = path.parent()
+        && parent.exists()
+    {
+        parent.to_path_buf()
+    } else {
         return Err(err_json(
             StatusCode::NOT_FOUND,
             format!("Path does not exist: {trimmed}"),
         ));
-    }
+    };
 
     #[cfg(windows)]
     {
-        let mut cmd = std::process::Command::new("explorer");
-        if req.reveal_file && path.is_file() {
-            cmd.arg(format!("/select,{}", trimmed));
-        } else if path.is_file() {
-            if let Some(parent) = path.parent() {
-                cmd.arg(parent);
+        let reveal = req.reveal_file && target.is_file();
+        tokio::task::spawn_blocking(move || {
+            if reveal {
+                reveal_file_in_explorer(&target)
             } else {
-                cmd.arg(trimmed);
+                let folder = if target.is_file() {
+                    target.parent().unwrap_or(&target)
+                } else {
+                    target.as_path()
+                };
+                let normalized = normalize_windows_path(folder);
+                std::process::Command::new("explorer")
+                    .arg(normalized)
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("Failed to open Explorer: {e}"))
             }
-        } else {
-            cmd.arg(trimmed);
-        }
-        cmd.spawn()
-            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to open Explorer: {e}")))?;
+        })
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Explorer task failed: {e}")))?
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
 
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct OpenUrlRequest {
-    url: String,
 }
 
 fn open_release_url_in_browser(url: &str) -> Result<(), String> {
@@ -313,14 +493,6 @@ fn open_release_url_in_browser(url: &str) -> Result<(), String> {
     }
 
     Ok(())
-}
-
-async fn api_open_url(
-    Json(req): Json<OpenUrlRequest>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    open_release_url_in_browser(&req.url)
-        .map_err(|e| err_json(StatusCode::BAD_REQUEST, e))?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Performs a read-only GitHub Releases check. Never downloads or overwrites executables.
@@ -358,17 +530,9 @@ async fn check_app_update_once(
                 );
             }
         }
-        Ok(Some(release)) => {
-            state.set_app_update(AppUpdateStatus::up_to_date(Some(release.version)));
-            if log_when_up_to_date {
-                state.emit_log(
-                    format!("Media Downloader is up to date (v{CURRENT_VERSION})."),
-                    "success",
-                );
-            }
-        }
-        Ok(None) => {
-            state.set_app_update(AppUpdateStatus::up_to_date(None));
+        Ok(release_opt) => {
+            let latest = release_opt.map(|r| r.version);
+            state.set_app_update(AppUpdateStatus::up_to_date(latest));
             if log_when_up_to_date {
                 state.emit_log(
                     format!("Media Downloader is up to date (v{CURRENT_VERSION})."),
@@ -417,7 +581,7 @@ pub fn spawn_bootstrap_task(state: Arc<AppState>, auto_startup: bool) {
             *busy = true;
         }
 
-        let status = probe_dependencies(true).await;
+        let mut status = probe_dependencies(true).await;
         let missing_any = status.yt_dlp.is_none()
             || status.ffmpeg.is_none()
             || status.ffprobe.is_none()
@@ -425,10 +589,8 @@ pub fn spawn_bootstrap_task(state: Arc<AppState>, auto_startup: bool) {
 
         if !missing_any && auto_startup {
             *state.deps_busy.write().await = false;
-            let final_status = probe_dependencies(false).await;
-            state.emit(ServerEvent::Deps {
-                status: final_status,
-            });
+            status.busy = false;
+            state.emit(ServerEvent::Deps { status });
             return;
         }
 
@@ -532,21 +694,30 @@ async fn api_inspect(
     let url = req.url.trim().to_string();
     state.emit_log(format!("Inspecting URL: {url}"), "info");
 
-    let (mut info, preview) = inspect_url(&yt_dlp, &url)
+    let (mut info, preview_candidates) = inspect_url(&yt_dlp, &url)
         .await
         .map_err(|e| {
             state.emit_log(format!("Inspect failed: {e}"), "error");
             err_json(StatusCode::BAD_GATEWAY, e)
         })?;
 
-    if let Some(stream_src) = preview {
-        let token = uuid::Uuid::new_v4().to_string();
-        let mut map = state.preview_streams.write().await;
-        if map.len() > 8 {
-            map.clear();
-        }
-        map.insert(token.clone(), stream_src);
-        info.preview_proxy_url = Some(format!("/api/proxy-media/{token}"));
+    let (video_stream, audio_stream) = tokio::join!(
+        select_playable_preview(&state.http_client, preview_candidates.video),
+        select_playable_preview(&state.http_client, preview_candidates.audio),
+    );
+
+    if let Some(src) = video_stream {
+        let kind = src.kind;
+        let url = register_preview_source(&state, src).await;
+        info.preview_video_url = Some(url);
+        info.preview_video_kind = Some(kind);
+    }
+
+    if let Some(src) = audio_stream {
+        let kind = src.kind;
+        let url = register_preview_source(&state, src).await;
+        info.preview_audio_url = Some(url);
+        info.preview_audio_kind = Some(kind);
     }
 
     let dur_text = info
@@ -561,6 +732,345 @@ async fn api_inspect(
     Ok(Json(info))
 }
 
+async fn register_preview_source(state: &Arc<AppState>, source: PreviewStreamSource) -> String {
+    let token = uuid::Uuid::new_v4().to_string();
+    match source.kind {
+        PreviewStreamKind::Direct => {
+            state.preview_streams.write().await.insert(token.clone(), source);
+            format!("/api/proxy-media/{token}")
+        }
+        PreviewStreamKind::Hls => {
+            state.hls_sessions.write().await.insert(
+                token.clone(),
+                Arc::new(Mutex::new(HlsSession::new(source.url, source.headers))),
+            );
+            format!("/api/proxy-hls/{token}/master.m3u8")
+        }
+    }
+}
+
+fn apply_upstream_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &HashMap<String, String>,
+) -> reqwest::RequestBuilder {
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        if lower == "host" || lower == "accept-encoding" || lower == "range" {
+            continue;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    req
+}
+
+/// Probes ranked preview candidates and returns the first playable stream:
+/// - Direct HTTP(S): tiny `Range: bytes=0-1023` check returning HTTP 200/206.
+/// - HLS `.m3u8`: fetches manifest and verifies HTTP 200 + `#EXTM3U` header.
+async fn select_playable_preview(
+    client: &reqwest::Client,
+    candidates: Vec<PreviewStreamSource>,
+) -> Option<PreviewStreamSource> {
+    for candidate in candidates {
+        let mut req = apply_upstream_headers(
+            client.get(&candidate.url).timeout(Duration::from_secs(5)),
+            &candidate.headers,
+        );
+        if candidate.kind == PreviewStreamKind::Direct {
+            req = req.header(header::RANGE, "bytes=0-1023");
+        }
+        if let Ok(resp) = req.send().await {
+            if !resp.status().is_success() {
+                continue;
+            }
+            match candidate.kind {
+                PreviewStreamKind::Direct => return Some(candidate),
+                PreviewStreamKind::Hls => {
+                    if let Ok(body) = resp.text().await
+                        && body.trim_start().starts_with("#EXTM3U")
+                    {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn api_proxy_hls_master(
+    State(state): State<Arc<AppState>>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    let Some(session_arc) = state.hls_sessions.read().await.get(&token) else {
+        return (StatusCode::NOT_FOUND, "HLS preview session expired or not found").into_response();
+    };
+
+    let (root_url, headers) = {
+        let sess = session_arc.lock().await;
+        (sess.root_url.clone(), sess.headers.clone())
+    };
+
+    fetch_and_proxy_hls_resource(&state, &token, &session_arc, &root_url, &headers, None, true)
+        .await
+}
+
+async fn api_proxy_hls_item(
+    State(state): State<Arc<AppState>>,
+    AxumPath((token, item_id)): AxumPath<(String, String)>,
+    req_headers: HeaderMap,
+) -> Response {
+    let Some(session_arc) = state.hls_sessions.read().await.get(&token) else {
+        return (StatusCode::NOT_FOUND, "HLS preview session expired or not found").into_response();
+    };
+
+    let (target_url, headers) = {
+        let sess = session_arc.lock().await;
+        let Some(url) = sess.id_to_url.get(&item_id).cloned() else {
+            return (StatusCode::NOT_FOUND, "HLS preview item not found").into_response();
+        };
+        (url, sess.headers.clone())
+    };
+
+    fetch_and_proxy_hls_resource(
+        &state,
+        &token,
+        &session_arc,
+        &target_url,
+        &headers,
+        Some(&req_headers),
+        false,
+    )
+    .await
+}
+
+async fn fetch_and_proxy_hls_resource(
+    state: &Arc<AppState>,
+    token: &str,
+    session_arc: &Arc<Mutex<HlsSession>>,
+    target_url: &str,
+    headers: &HashMap<String, String>,
+    req_headers: Option<&HeaderMap>,
+    force_playlist: bool,
+) -> Response {
+    let mut upstream_req = apply_upstream_headers(state.http_client.get(target_url), headers);
+    if !force_playlist
+        && let Some(hdrs) = req_headers
+        && let Some(range) = hdrs.get(header::RANGE)
+        && let Ok(r_str) = range.to_str()
+    {
+        upstream_req = upstream_req.header(header::RANGE, r_str);
+    }
+
+    let upstream = match upstream_req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("Failed fetching HLS stream: {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    if !status.is_success() {
+        return (status, format!("Upstream returned HTTP {}", status.as_u16())).into_response();
+    }
+
+    if force_playlist || is_hls_playlist_response(target_url, &content_type) {
+        let Ok(bytes) = upstream.bytes().await else {
+            return (StatusCode::BAD_GATEWAY, "Failed reading HLS playlist").into_response();
+        };
+        if let Ok(text) = std::str::from_utf8(&bytes)
+            && text.trim_start().starts_with("#EXTM3U")
+        {
+            let rewritten = {
+                let mut sess = session_arc.lock().await;
+                rewrite_hls_playlist(text, target_url, token, &mut sess)
+            };
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/vnd.apple.mpegurl; charset=utf-8"),
+            );
+            resp_headers.insert(
+                HeaderName::from_static("cache-control"),
+                HeaderValue::from_static("no-store"),
+            );
+            return (StatusCode::OK, resp_headers, rewritten).into_response();
+        }
+
+        let mut resp_headers = HeaderMap::new();
+        if let Ok(val) = HeaderValue::from_str(if content_type.is_empty() {
+            "application/octet-stream"
+        } else {
+            &content_type
+        }) {
+            resp_headers.insert(header::CONTENT_TYPE, val);
+        }
+        return (status, resp_headers, bytes).into_response();
+    }
+
+    let mut resp_headers = HeaderMap::new();
+    for hname in [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+    ] {
+        if let Some(val) = upstream.headers().get(&hname) {
+            resp_headers.insert(hname, val.clone());
+        }
+    }
+    resp_headers.insert(
+        HeaderName::from_static("cache-control"),
+        HeaderValue::from_static("no-store"),
+    );
+
+    let body = Body::from_stream(upstream.bytes_stream());
+    (status, resp_headers, body).into_response()
+}
+
+fn is_hls_playlist_response(target_url: &str, content_type: &str) -> bool {
+    let ct_lower = content_type.to_ascii_lowercase();
+    if ct_lower.contains("mpegurl") || ct_lower.contains("m3u8") {
+        return true;
+    }
+    let path_only = target_url.split('?').next().unwrap_or(target_url);
+    let path_lower = path_only.to_ascii_lowercase();
+    if path_lower.ends_with(".ts")
+        || path_lower.ends_with(".m4s")
+        || path_lower.ends_with(".mp4")
+        || path_lower.ends_with(".aac")
+    {
+        return false;
+    }
+    path_lower.ends_with(".m3u8")
+        || path_lower.contains("/hls_playlist/")
+        || path_lower.contains("/hls_variant/")
+}
+
+fn resolve_hls_url(base_url: &str, candidate: &str) -> String {
+    let trimmed = candidate.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|base| base.join(trimmed).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+fn rewrite_uri_attributes(
+    line: &str,
+    base_url: &str,
+    token: &str,
+    session: &mut HlsSession,
+) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(idx) = rest.find("URI=\"") {
+        out.push_str(&rest[..idx + 5]);
+        let after_quote = &rest[idx + 5..];
+        if let Some(end_quote) = after_quote.find('"') {
+            let raw_uri = &after_quote[..end_quote];
+            let resolved = resolve_hls_url(base_url, raw_uri);
+            let id = session.register_url(resolved);
+            out.push_str(&format!("/api/proxy-hls/{token}/item/{id}"));
+            out.push('"');
+            rest = &after_quote[end_quote + 1..];
+        } else {
+            out.push_str(after_quote);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn stream_inf_height(line: &str) -> Option<u32> {
+    let idx = line.find("RESOLUTION=")?;
+    let rest = &line[idx + "RESOLUTION=".len()..];
+    let token = rest.split(',').next()?;
+    let (_, h) = token.split_once('x')?;
+    h.trim().parse::<u32>().ok()
+}
+
+/// Rewrites an HLS master or media playlist so all child playlists & segments flow through our
+/// local proxy. For master playlists that offer H.264 (`avc1`) variants alongside VP9/AV1,
+/// keeps H.264 variants (capped at <=1080p when available) for instant, glitch-free playback in
+/// WebView2 / `hls.js`.
+fn rewrite_hls_playlist(
+    content: &str,
+    base_url: &str,
+    token: &str,
+    session: &mut HlsSession,
+) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let has_avc1 = lines
+        .iter()
+        .any(|l| l.starts_with("#EXT-X-STREAM-INF:") && l.contains("avc1"));
+    let has_avc1_hd_or_lower = lines.iter().any(|l| {
+        l.starts_with("#EXT-X-STREAM-INF:")
+            && l.contains("avc1")
+            && stream_inf_height(l).is_none_or(|h| h <= 1080)
+    });
+
+    let mut out = Vec::with_capacity(lines.len());
+    let mut skip_next_url = false;
+
+    for raw_line in lines {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+
+        if skip_next_url {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                skip_next_url = false;
+                continue;
+            }
+            if !trimmed.is_empty() {
+                skip_next_url = false;
+            }
+        }
+
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed.starts_with("#EXT-X-STREAM-INF:") && has_avc1 {
+            let is_avc1 = trimmed.contains("avc1");
+            let too_high = has_avc1_hd_or_lower
+                && stream_inf_height(trimmed).is_some_and(|h| h > 1080);
+            if !is_avc1 || too_high {
+                skip_next_url = true;
+                continue;
+            }
+        }
+
+        if trimmed.starts_with('#') {
+            if trimmed.contains("URI=\"") {
+                out.push(rewrite_uri_attributes(line, base_url, token, session));
+            } else {
+                out.push(line.to_string());
+            }
+        } else {
+            let resolved = resolve_hls_url(base_url, trimmed);
+            let id = session.register_url(resolved);
+            out.push(format!("/api/proxy-hls/{token}/item/{id}"));
+        }
+    }
+
+    out.join("\n") + "\n"
+}
+
 /// Proxies direct preview media streams with Range request support so HTML5 `<video>`/`<audio>`
 /// can scrub any non-YouTube or non-embeddable video smoothly without CORS/header restrictions.
 async fn api_proxy_media(
@@ -568,28 +1078,15 @@ async fn api_proxy_media(
     AxumPath(token): AxumPath<String>,
     req_headers: HeaderMap,
 ) -> Response {
-    let source = {
-        let map = state.preview_streams.read().await;
-        map.get(&token).cloned()
-    };
-
-    let Some(source) = source else {
+    let Some(source) = state.preview_streams.read().await.get(&token) else {
         return (StatusCode::NOT_FOUND, "Preview stream expired or not found").into_response();
     };
 
-    let mut upstream_req = state.http_client.get(&source.url);
-    for (k, v) in &source.headers {
-        let lower = k.to_ascii_lowercase();
-        if lower == "host" || lower == "accept-encoding" || lower == "range" {
-            continue;
-        }
-        upstream_req = upstream_req.header(k.as_str(), v.as_str());
-    }
-
-    if let Some(range) = req_headers.get(header::RANGE) {
-        if let Ok(r_str) = range.to_str() {
-            upstream_req = upstream_req.header(header::RANGE, r_str);
-        }
+    let mut upstream_req = apply_upstream_headers(state.http_client.get(&source.url), &source.headers);
+    if let Some(range) = req_headers.get(header::RANGE)
+        && let Ok(r_str) = range.to_str()
+    {
+        upstream_req = upstream_req.header(header::RANGE, r_str);
     }
 
     let upstream = match upstream_req.send().await {
@@ -604,6 +1101,12 @@ async fn api_proxy_media(
     };
 
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
+    if !status.is_success() {
+        state.emit_log(
+            format!("Preview proxy received HTTP {} from upstream.", status.as_u16()),
+            "muted",
+        );
+    }
     let mut resp_headers = HeaderMap::new();
 
     for hname in [
@@ -617,10 +1120,10 @@ async fn api_proxy_media(
         }
     }
 
-    if !resp_headers.contains_key(header::CONTENT_TYPE) {
-        if let Ok(val) = HeaderValue::from_str(&source.mime_type) {
-            resp_headers.insert(header::CONTENT_TYPE, val);
-        }
+    if !resp_headers.contains_key(header::CONTENT_TYPE)
+        && let Ok(val) = HeaderValue::from_str(&source.mime_type)
+    {
+        resp_headers.insert(header::CONTENT_TYPE, val);
     }
     if !resp_headers.contains_key(header::ACCEPT_RANGES) {
         resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -677,19 +1180,7 @@ async fn api_start_download(
     clean_req.output_dir = output_dir.clone();
 
     let args = build_download_args(&clean_req, normalized_crop.as_ref());
-    let display_cmd = format!(
-        "yt-dlp {}",
-        args.iter()
-            .map(|a| {
-                if a.contains(' ') || a.contains('>') || a.contains('*') {
-                    format!("\"{a}\"")
-                } else {
-                    a.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    let display_cmd = format!("yt-dlp {}", format_cmd_for_log(&args));
 
     let job_id = uuid::Uuid::new_v4().to_string();
 
@@ -884,13 +1375,14 @@ async fn api_start_download(
                 error: None,
             });
         } else if final_success {
+            let verified_path = final_output_path.and_then(|p| verify_output_file_path(&p));
             st.emit_log("Download completed successfully!", "success");
             st.emit(ServerEvent::DownloadFinished {
                 job_id: job_id_bg,
                 success: true,
                 cancelled: false,
                 exit_code: final_exit_code,
-                output_path: final_output_path,
+                output_path: verified_path,
                 error: None,
             });
         } else {
@@ -990,6 +1482,22 @@ fn resolve_downloaded_media_file(dir: &Path, hinted: Option<&str>) -> Option<Pat
     best.map(|(_, p)| p)
 }
 
+fn verify_output_file_path(raw: &str) -> Option<String> {
+    let p = PathBuf::from(raw);
+    if p.is_file() {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    // If yt-dlp remuxed or converted the file after our last matched log line (e.g. `.webm` -> `.mp4`),
+    // check common final media extensions sharing the same stem.
+    for ext in ["mp4", "m4a", "opus", "mp3", "flac", "webm", "mkv"] {
+        let alt = p.with_extension(ext);
+        if alt.is_file() {
+            return Some(alt.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 fn build_trimmed_destination(output_dir: &Path, source_file: &Path, filename_tag: &str) -> PathBuf {
     let stem = source_file
         .file_stem()
@@ -1045,8 +1553,8 @@ async fn run_streaming_process(
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let last_output_path = Arc::new(Mutex::new(None::<String>));
-    let written_thumbs = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let last_output_path = Arc::new(std::sync::Mutex::new(None::<String>));
+    let written_thumbs = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
     let saw_remote_err = Arc::new(AtomicBool::new(false));
     let cwd_str = cwd.to_string_lossy().into_owned();
 
@@ -1062,10 +1570,10 @@ async fn run_streaming_process(
                 if is_ffmpeg_remote_http_error(&line) {
                     remote_out.store(true, Ordering::Relaxed);
                 }
-                if let Some(thumb) = parse_written_thumbnail_path(&line) {
-                    if let Ok(mut guard) = thumbs_out.try_lock() {
-                        guard.push(thumb);
-                    }
+                if let Some(thumb) = parse_written_thumbnail_path(&line)
+                    && let Ok(mut guard) = thumbs_out.lock()
+                {
+                    guard.push(thumb);
                 }
                 if let Some(progress) = parse_progress_line(&line, clip_duration) {
                     st_out.emit(ServerEvent::Progress {
@@ -1073,10 +1581,10 @@ async fn run_streaming_process(
                         progress,
                     });
                 }
-                if let Some(p) = parse_output_path(&line, &out_dir_1) {
-                    if let Ok(mut guard) = path_out.try_lock() {
-                        *guard = Some(p);
-                    }
+                if let Some(p) = parse_output_path(&line, &out_dir_1)
+                    && let Ok(mut guard) = path_out.lock()
+                {
+                    *guard = Some(p);
                 }
                 st_out.emit_log(line, "stdout");
             })
@@ -1101,10 +1609,10 @@ async fn run_streaming_process(
                         progress,
                     });
                 }
-                if let Some(p) = parse_output_path(&line, &out_dir_2) {
-                    if let Ok(mut guard) = path_err.try_lock() {
-                        *guard = Some(p);
-                    }
+                if let Some(p) = parse_output_path(&line, &out_dir_2)
+                    && let Ok(mut guard) = path_err.lock()
+                {
+                    *guard = Some(p);
                 }
                 let level = if line.starts_with("ERROR:") {
                     "error"
@@ -1123,8 +1631,11 @@ async fn run_streaming_process(
     let _ = out_task.await;
     let _ = err_task.await;
 
-    let detected_path = last_output_path.lock().await.clone();
-    let thumbs = written_thumbs.lock().await.clone();
+    let detected_path = last_output_path.lock().ok().and_then(|g| g.clone());
+    let thumbs = written_thumbs
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let remote_flag = saw_remote_err.load(Ordering::Relaxed);
 
     match status {
@@ -1187,4 +1698,73 @@ struct ErrorBody {
 
 fn err_json(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
     (status, Json(ErrorBody { error: msg.into() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_hls_playlist_response_distinguishes_youtube_ts_segments() {
+        assert!(!is_hls_playlist_response(
+            "https://rr4.googlevideo.com/videoplayback/playlist/index.m3u8/govp/slices=0-100/file/seg.ts",
+            "application/octet-stream"
+        ));
+        assert!(is_hls_playlist_response(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/123/index.m3u8",
+            "application/vnd.apple.mpegurl"
+        ));
+        assert!(is_hls_playlist_response(
+            "https://example.com/live/master.m3u8?token=abc",
+            ""
+        ));
+    }
+
+    #[test]
+    fn test_rewrite_hls_playlist_filters_vp9_and_rewrites_urls() {
+        let master = "\
+#EXTM3U
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",URI=\"https://manifest.googlevideo.com/audio/234/index.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=1461249,CODECS=\"avc1.4D401F,mp4a.40.2\",RESOLUTION=854x480,AUDIO=\"234\"
+https://manifest.googlevideo.com/video/231/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=20256111,CODECS=\"vp09.00.51.08,mp4a.40.2\",RESOLUTION=3840x2160,AUDIO=\"234\"
+https://manifest.googlevideo.com/video/628/index.m3u8
+";
+        let mut sess = HlsSession::new(
+            "https://manifest.googlevideo.com/master.m3u8".into(),
+            HashMap::new(),
+        );
+        let rewritten = rewrite_hls_playlist(
+            master,
+            "https://manifest.googlevideo.com/master.m3u8",
+            "tok1",
+            &mut sess,
+        );
+
+        assert!(rewritten.contains("URI=\"/api/proxy-hls/tok1/item/1\""));
+        assert!(rewritten.contains("/api/proxy-hls/tok1/item/2"));
+        assert!(rewritten.contains("avc1.4D401F"));
+        assert!(!rewritten.contains("vp09"));
+        assert!(!rewritten.contains("video/628"));
+        assert_eq!(
+            sess.id_to_url.get("1").map(|s| s.as_str()),
+            Some("https://manifest.googlevideo.com/audio/234/index.m3u8")
+        );
+        assert_eq!(
+            sess.id_to_url.get("2").map(|s| s.as_str()),
+            Some("https://manifest.googlevideo.com/video/231/index.m3u8")
+        );
+    }
+
+    #[test]
+    fn test_bounded_cache_evicts_oldest_only() {
+        let mut cache = BoundedCache::new(2);
+        cache.insert("a".into(), 1);
+        cache.insert("b".into(), 2);
+        cache.insert("c".into(), 3);
+        assert_eq!(cache.get("a"), None);
+        assert_eq!(cache.get("b"), Some(2));
+        assert_eq!(cache.get("c"), Some(3));
+    }
 }

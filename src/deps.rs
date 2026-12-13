@@ -1,7 +1,6 @@
 use crate::config::{enriched_path_env, local_tool_search_dirs, tools_dir};
 use futures_util::StreamExt;
 use serde::Serialize;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,21 +142,20 @@ where
             .map_err(|e| format!("Write failed for {label}: {e}"))?;
         downloaded += bytes.len() as u64;
 
-        if let Some(total_bytes) = total {
-            if total_bytes > 0 {
-                let pct = (downloaded * 100) / total_bytes;
-                let bucket = pct / 20;
-                if bucket > last_bucket && pct < 100 {
-                    last_bucket = bucket;
-                    emit(
-                        format!(
-                            "  {label}: {pct}% ({:.1} / {:.1} MB)",
-                            downloaded as f64 / 1_048_576.0,
-                            total_bytes as f64 / 1_048_576.0
-                        ),
-                        "muted",
-                    );
-                }
+        if let Some(pct) = total.and_then(|total_bytes| (downloaded * 100).checked_div(total_bytes))
+        {
+            let total_bytes = total.unwrap_or(1);
+            let bucket = pct / 20;
+            if bucket > last_bucket && pct < 100 {
+                last_bucket = bucket;
+                emit(
+                    format!(
+                        "  {label}: {pct}% ({:.1} / {:.1} MB)",
+                        downloaded as f64 / 1_048_576.0,
+                        total_bytes as f64 / 1_048_576.0
+                    ),
+                    "muted",
+                );
             }
         }
     }
@@ -190,7 +188,6 @@ fn extract_exes_from_zip(
         zip::ZipArchive::new(file).map_err(|e| format!("Failed to read zip archive: {e}"))?;
 
     let mut extracted = Vec::new();
-    let mut buf = Vec::new();
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -211,16 +208,11 @@ fn extract_exes_from_zip(
             .iter()
             .any(|target| target.eq_ignore_ascii_case(&file_name))
         {
-            buf.clear();
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed reading {file_name} from archive: {e}"))?;
             let out_path = dest_dir.join(&file_name);
             let mut out_file = std::fs::File::create(&out_path)
                 .map_err(|e| format!("Failed creating {}: {e}", out_path.display()))?;
-            out_file
-                .write_all(&buf)
-                .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
+            std::io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("Failed extracting {file_name} to {}: {e}", out_path.display()))?;
             extracted.push(file_name);
         }
     }

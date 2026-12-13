@@ -7,8 +7,10 @@
   <title>YouTube &amp; Media Downloader</title>
   <script>
     try {
-      if (localStorage.getItem("ytdl_theme") === "light") {
-        document.documentElement.setAttribute("data-theme", "light");
+      var savedTheme = localStorage.getItem("ytdl_theme");
+      if (savedTheme === "light") savedTheme = "galaxy";
+      if (savedTheme === "galaxy" || savedTheme === "frost" || savedTheme === "glass") {
+        document.documentElement.setAttribute("data-theme", savedTheme);
       }
     } catch {}
   </script>
@@ -36,16 +38,44 @@
         <span id="pill-js" class="dep-pill loading" title="JavaScript runtime (Deno / Node / Bun)">js: checking...</span>
         <button id="btn-install-deps" class="btn btn-ghost btn-sm hidden" title="Download missing dependencies">Install Missing</button>
         <button id="btn-update-ytdlp" class="btn btn-ghost btn-sm" title="Update yt-dlp and check for newer app releases">Update</button>
-        <button id="btn-theme-toggle" class="btn btn-ghost btn-sm theme-toggle" type="button" title="Toggle Dark Retro / Liquid Glass Light theme" aria-label="Toggle color theme">
-          <svg id="theme-icon-sun" class="theme-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="4"></circle>
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
-          </svg>
-          <svg id="theme-icon-moon" class="theme-icon hidden" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-          </svg>
-          <span id="theme-toggle-label">Light</span>
-        </button>
+        <div id="theme-dropdown" class="theme-dropdown">
+          <button
+            id="btn-theme-menu"
+            class="btn btn-ghost btn-sm theme-trigger"
+            type="button"
+            aria-haspopup="listbox"
+            aria-expanded="false"
+            title="Select color theme"
+          >
+            <span id="theme-trigger-dot" class="theme-dot dot-retro" aria-hidden="true"></span>
+            <span id="theme-trigger-label">Retro</span>
+            <svg class="theme-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+          <div id="theme-menu" class="theme-menu hidden" role="listbox" aria-label="Color theme">
+            <button class="theme-option active" type="button" role="option" data-theme-value="retro" aria-selected="true">
+              <span class="theme-dot dot-retro" aria-hidden="true"></span>
+              <span class="theme-option-name">Retro</span>
+              <span class="theme-check" aria-hidden="true">&#10003;</span>
+            </button>
+            <button class="theme-option" type="button" role="option" data-theme-value="galaxy" aria-selected="false">
+              <span class="theme-dot dot-galaxy" aria-hidden="true"></span>
+              <span class="theme-option-name">Galaxy</span>
+              <span class="theme-check" aria-hidden="true">&#10003;</span>
+            </button>
+            <button class="theme-option" type="button" role="option" data-theme-value="frost" aria-selected="false">
+              <span class="theme-dot dot-frost" aria-hidden="true"></span>
+              <span class="theme-option-name">Frost</span>
+              <span class="theme-check" aria-hidden="true">&#10003;</span>
+            </button>
+            <button class="theme-option" type="button" role="option" data-theme-value="glass" aria-selected="false">
+              <span class="theme-dot dot-glass" aria-hidden="true"></span>
+              <span class="theme-option-name">Glass</span>
+              <span class="theme-check" aria-hidden="true">&#10003;</span>
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -149,10 +179,10 @@
               <span id="placeholder-text">Video or audio preview will appear here</span>
             </div>
             <div id="yt-player-host" class="player-layer hidden"></div>
-            <video id="html5-video" class="player-layer hidden" controls playsinline></video>
+            <video id="html5-video" class="player-layer hidden" controls playsinline preload="metadata"></video>
             <div id="html5-audio-wrap" class="audio-stage hidden">
               <img id="audio-thumb" class="audio-thumb hidden" alt="Track thumbnail" />
-              <audio id="html5-audio" controls></audio>
+              <audio id="html5-audio" controls preload="metadata"></audio>
             </div>
           </div>
 
@@ -272,6 +302,7 @@
     </main>
   </div>
 
+  <script src="/hls.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
