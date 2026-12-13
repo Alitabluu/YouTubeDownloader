@@ -1,0 +1,80 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (Scrubbed)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build scrubbed release binary
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $flags = @(
+            "--remap-path-prefix=$($PWD.Path)=/src",
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$rustupHome=/rustup",
+            "--remap-path-prefix=$env:USERPROFILE=/user",
+            "-C", "link-arg=/PDBALTPATH:yt_downloader.pdb",
+            "-C", "link-arg=/BREPRO"
+          ) -join " "
+          $env:RUSTFLAGS = $flags
+          cargo build --release --locked
+
+      - name: Verify no runner paths leaked into binary
+        shell: pwsh
+        run: |
+          $exe = "target/release/yt-downloader.exe"
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($ascii -match [regex]::Escape($env:USERPROFILE)) {
+            throw "Found USERPROFILE path inside release binary!"
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          "$hash  yt-downloader.exe" | Set-Content -NoNewline -Path "target/release/SHA256SUMS.txt"
+          Write-Host "Verified clean binary. SHA256: $hash"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yt-downloader-windows-x64
+          path: |
+            target/release/yt-downloader.exe
+            target/release/SHA256SUMS.txt
+
+      - name: Create GitHub Release (on version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag target/release/yt-downloader.exe target/release/SHA256SUMS.txt --clobber
+          } else {
+            gh release create $tag target/release/yt-downloader.exe target/release/SHA256SUMS.txt `
+              --title "YouTube & Media Downloader $tag" `
+              --generate-notes
+          }

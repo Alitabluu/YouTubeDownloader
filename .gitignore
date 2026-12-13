@@ -1,11 +1,21 @@
 /target
 **/*.rs.bk
 *.pdb
-yt-dlp.exe
-ffmpeg.exe
-ffprobe.exe
-deno.exe
-settings.json
-*.WebView2/
 *.exe
+*.WebView2/
 .ytdl_trim_*/
+settings.json
+
+# Downloaded media / temporary sidecars
+*.mp4
+*.mkv
+*.webm
+*.mp3
+*.flac
+*.opus
+*.m4a
+*.wav
+*.aac
+*.webp
+*.part
+*.ytdl
