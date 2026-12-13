@@ -7,10 +7,14 @@
   const state = {
     mode: "video",
     audioProfile: "quality",
+    theme: "dark",
     outputDir: "",
     exactCut: true,
     isDownloading: false,
     depsBusy: false,
+    isAppUpdating: false,
+    appVersion: "",
+    lastReleaseUrl: null,
     lastOutputPath: null,
 
     // Media & Preview
@@ -41,11 +45,31 @@
   const $ = (id) => document.getElementById(id);
 
   const el = {
+    appShell: $("app-shell"),
+    appVersionTag: $("app-version-tag"),
     pillYtDlp: $("pill-ytdlp"),
     pillFfmpeg: $("pill-ffmpeg"),
     pillJs: $("pill-js"),
     btnInstallDeps: $("btn-install-deps"),
     btnUpdateYtDlp: $("btn-update-ytdlp"),
+    btnThemeToggle: $("btn-theme-toggle"),
+    themeIconSun: $("theme-icon-sun"),
+    themeIconMoon: $("theme-icon-moon"),
+    themeToggleLabel: $("theme-toggle-label"),
+
+    updateErrorBanner: $("update-error-banner"),
+    updateErrorTitle: $("update-error-title"),
+    updateErrorDetail: $("update-error-detail"),
+    btnRetryAppUpdate: $("btn-retry-app-update"),
+    btnOpenRelease: $("btn-open-release"),
+    btnDismissUpdateError: $("btn-dismiss-update-error"),
+
+    updateOverlay: $("update-overlay"),
+    updateVersionBadge: $("update-version-badge"),
+    updateOverlayMessage: $("update-overlay-message"),
+    updateProgressFill: $("update-progress-fill"),
+    updateProgressPct: $("update-progress-pct"),
+    updateProgressBytes: $("update-progress-bytes"),
 
     urlInput: $("url-input"),
     btnClearUrl: $("btn-clear-url"),
@@ -295,6 +319,94 @@
       : `Download ${base}`;
   }
 
+  function setTheme(theme, persist = true) {
+    state.theme = theme === "light" ? "light" : "dark";
+    const isLight = state.theme === "light";
+    if (isLight) {
+      document.documentElement.setAttribute("data-theme", "light");
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+    }
+    try {
+      localStorage.setItem("ytdl_theme", state.theme);
+    } catch {}
+    el.themeIconSun.classList.toggle("hidden", isLight);
+    el.themeIconMoon.classList.toggle("hidden", !isLight);
+    el.themeToggleLabel.textContent = isLight ? "Dark" : "Light";
+    el.btnThemeToggle.title = isLight
+      ? "Switch to Dark Retro theme"
+      : "Switch to Liquid Glass Light theme";
+    if (persist) saveSettings();
+  }
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB"];
+    let val = bytes;
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+  }
+
+  function renderAppUpdate(upd) {
+    if (!upd) return;
+    if (upd.current_version) {
+      state.appVersion = upd.current_version;
+      el.appVersionTag.textContent = `v${upd.current_version}`;
+    }
+
+    const blocking = Boolean(upd.blocking);
+    state.isAppUpdating = blocking;
+    el.updateOverlay.classList.toggle("hidden", !blocking);
+    if (el.appShell) {
+      el.appShell.inert = blocking;
+    }
+
+    if (blocking) {
+      el.updateErrorBanner.classList.add("hidden");
+      const fromVer = upd.current_version ? `v${upd.current_version}` : "current";
+      const toVer = upd.latest_version ? `v${upd.latest_version}` : "latest";
+      el.updateVersionBadge.textContent = `${fromVer} → ${toVer}`;
+      el.updateOverlayMessage.textContent = upd.message || "Updating application...";
+
+      if (typeof upd.progress_percent === "number") {
+        el.updateProgressFill.classList.remove("indeterminate");
+        el.updateProgressFill.style.width = `${clamp(upd.progress_percent, 0, 100).toFixed(1)}%`;
+        el.updateProgressPct.textContent =
+          upd.phase === "restarting"
+            ? "Restarting..."
+            : upd.phase === "installing"
+              ? "Installing..."
+              : `${upd.progress_percent.toFixed(1)}%`;
+      } else {
+        el.updateProgressFill.classList.add("indeterminate");
+        el.updateProgressPct.textContent = "Working...";
+      }
+
+      if (upd.total_bytes && upd.total_bytes > 0) {
+        el.updateProgressBytes.textContent = `${formatBytes(upd.downloaded_bytes)} / ${formatBytes(upd.total_bytes)}`;
+      } else if (upd.downloaded_bytes > 0) {
+        el.updateProgressBytes.textContent = formatBytes(upd.downloaded_bytes);
+      } else {
+        el.updateProgressBytes.textContent = "";
+      }
+      return;
+    }
+
+    if (upd.phase === "failed") {
+      state.lastReleaseUrl = upd.release_url || null;
+      el.updateErrorTitle.textContent = upd.message || "Auto-update failed";
+      el.updateErrorDetail.textContent = upd.error || "";
+      el.btnOpenRelease.classList.toggle("hidden", !state.lastReleaseUrl);
+      el.updateErrorBanner.classList.remove("hidden");
+    } else {
+      el.updateErrorBanner.classList.add("hidden");
+    }
+  }
+
   async function saveSettings() {
     if (!state.outputDir) return;
     try {
@@ -306,6 +418,7 @@
           mode: state.mode,
           audio_profile: state.audioProfile,
           exact_cut: state.exactCut,
+          theme: state.theme,
         }),
       });
     } catch {
@@ -364,6 +477,7 @@
 
   function showPlaceholder(msg) {
     stopAndHideAllPlayers();
+    el.playerStage.classList.add("empty");
     el.playerPlaceholder.classList.remove("hidden");
     el.placeholderText.textContent = msg;
     el.previewSourceBadge.classList.add("hidden");
@@ -372,6 +486,7 @@
 
   function mountYouTubePlayer(videoId) {
     stopAndHideAllPlayers();
+    el.playerStage.classList.remove("empty");
     el.playerPlaceholder.classList.add("hidden");
     el.ytPlayerHost.classList.remove("hidden");
     el.ytPlayerHost.innerHTML = '<div id="yt-iframe-target"></div>';
@@ -422,6 +537,7 @@
 
   function mountHtml5Player(proxyUrl, isAudioOnly, thumbnailUrl) {
     stopAndHideAllPlayers();
+    el.playerStage.classList.remove("empty");
     el.playerPlaceholder.classList.add("hidden");
     el.previewSourceBadge.textContent = isAudioOnly ? "Audio Stream" : "Direct Stream";
     el.previewSourceBadge.classList.remove("hidden");
@@ -884,6 +1000,7 @@
   // URL Inspection & Preview Loading
   // ---------------------------------------------------------------------------
   async function inspectCurrentUrl() {
+    if (state.isAppUpdating) return;
     const url = el.urlInput.value.trim();
     if (!url) return;
 
@@ -1024,6 +1141,7 @@
   }
 
   async function startDownload() {
+    if (state.isAppUpdating) return;
     const url = el.urlInput.value.trim();
     if (!url) {
       showResultBanner("warn", "Please paste a media URL first.");
@@ -1089,13 +1207,38 @@
     });
   });
 
-  // Mode, Audio Profile & Folder Buttons
+  // Mode, Audio Profile, Theme & Folder Buttons
   el.modeVideo.addEventListener("click", () => setMode("video"));
   el.modeAudio.addEventListener("click", () => setMode("audio"));
   el.audioProfileQuality.addEventListener("click", () => setAudioProfile("quality"));
   el.audioProfileCompat.addEventListener("click", () => setAudioProfile("compatibility"));
   el.audioProfileSwitch.addEventListener("click", () => {
     setAudioProfile(state.audioProfile === "quality" ? "compatibility" : "quality");
+  });
+  el.btnThemeToggle.addEventListener("click", () => {
+    setTheme(state.theme === "light" ? "dark" : "light");
+  });
+
+  el.btnRetryAppUpdate.addEventListener("click", async () => {
+    el.updateErrorBanner.classList.add("hidden");
+    const resp = await fetch("/api/app-update/retry", { method: "POST" });
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      appendLog(data.error || "Could not retry app update.", "warn");
+    }
+  });
+
+  el.btnOpenRelease.addEventListener("click", async () => {
+    if (!state.lastReleaseUrl) return;
+    await fetch("/api/open-url", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: state.lastReleaseUrl }),
+    });
+  });
+
+  el.btnDismissUpdateError.addEventListener("click", () => {
+    el.updateErrorBanner.classList.add("hidden");
   });
 
   el.btnBrowse.addEventListener("click", async () => {
@@ -1148,6 +1291,10 @@
 
         case "deps":
           renderDeps(ev.status);
+          break;
+
+        case "app_update":
+          renderAppUpdate(ev.status);
           break;
 
         case "download_started":
@@ -1213,9 +1360,18 @@
       el.outputDirInput.value = state.outputDir;
       state.exactCut = data.settings.exact_cut !== false;
       el.exactCut.checked = state.exactCut;
+      setTheme(data.settings.theme || "dark", false);
       setAudioProfile(data.settings.audio_profile || "quality", false);
       setMode(data.settings.mode || "video", false);
       renderDeps(data.deps);
+
+      if (data.app_version) {
+        state.appVersion = data.app_version;
+        el.appVersionTag.textContent = `v${data.app_version}`;
+      }
+      if (data.app_update) {
+        renderAppUpdate(data.app_update);
+      }
 
       if (data.active_job) {
         setDownloadingUi(true);

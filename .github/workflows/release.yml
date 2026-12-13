@@ -29,6 +29,11 @@ jobs:
       - name: Build scrubbed release binary
         shell: pwsh
         run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^v?(\d+\.\d+\.\d+.*)$') {
+            $env:APP_VERSION = $Matches[1]
+            Write-Host "Embedding release version: $($env:APP_VERSION)"
+          }
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
           $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
           $flags = @(

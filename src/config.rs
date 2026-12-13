@@ -27,6 +27,19 @@ impl Default for AudioProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    Dark,
+    Light,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        Self::Dark
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub output_dir: String,
@@ -36,6 +49,8 @@ pub struct AppSettings {
     pub audio_profile: AudioProfile,
     #[serde(default = "default_exact_cut")]
     pub exact_cut: bool,
+    #[serde(default)]
+    pub theme: ThemeMode,
 }
 
 fn default_exact_cut() -> bool {
@@ -54,6 +69,7 @@ impl Default for AppSettings {
             mode: DownloadMode::Video,
             audio_profile: AudioProfile::Quality,
             exact_cut: true,
+            theme: ThemeMode::Dark,
         }
     }
 }

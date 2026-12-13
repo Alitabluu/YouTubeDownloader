@@ -5,10 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
   <title>YouTube &amp; Media Downloader</title>
+  <script>
+    try {
+      if (localStorage.getItem("ytdl_theme") === "light") {
+        document.documentElement.setAttribute("data-theme", "light");
+      }
+    } catch {}
+  </script>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <div id="app-shell" class="app-shell">
     <!-- Top Header & Dependency Status -->
     <header class="topbar">
       <div class="brand">
@@ -19,7 +26,7 @@
         </div>
         <div>
           <h1>Media Downloader</h1>
-          <span class="subtitle">Powered by yt-dlp &amp; FFmpeg</span>
+          <span class="subtitle">Powered by yt-dlp &amp; FFmpeg &middot; <span id="app-version-tag">v0.1.0</span></span>
         </div>
       </div>
 
@@ -29,8 +36,31 @@
         <span id="pill-js" class="dep-pill loading" title="JavaScript runtime (Deno / Node / Bun)">js: checking...</span>
         <button id="btn-install-deps" class="btn btn-ghost btn-sm hidden" title="Download missing dependencies">Install Missing</button>
         <button id="btn-update-ytdlp" class="btn btn-ghost btn-sm" title="Run yt-dlp -U">Update yt-dlp</button>
+        <button id="btn-theme-toggle" class="btn btn-ghost btn-sm theme-toggle" type="button" title="Toggle Dark Retro / Liquid Glass Light theme" aria-label="Toggle color theme">
+          <svg id="theme-icon-sun" class="theme-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg id="theme-icon-moon" class="theme-icon hidden" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+          <span id="theme-toggle-label">Light</span>
+        </button>
       </div>
     </header>
+
+    <!-- Non-blocking App Update Error Banner (shown only if auto-update fails) -->
+    <div id="update-error-banner" class="update-error-banner hidden" role="alert">
+      <div class="update-error-copy">
+        <strong id="update-error-title">Auto-update failed</strong>
+        <span id="update-error-detail"></span>
+      </div>
+      <div class="update-error-actions">
+        <button id="btn-retry-app-update" class="btn btn-secondary btn-xs" type="button">Retry Update</button>
+        <button id="btn-open-release" class="btn btn-ghost btn-xs hidden" type="button">Open Release</button>
+        <button id="btn-dismiss-update-error" class="btn btn-ghost btn-xs" type="button" aria-label="Dismiss">&times;</button>
+      </div>
+    </div>
 
     <main class="main-grid">
       <!-- Left / Top Controls Column -->
@@ -42,7 +72,7 @@
             <input
               id="url-input"
               type="url"
-              placeholder="Paste a YouTube, Twitch, SoundCloud, Vimeo, X, or any yt-dlp URL..."
+              placeholder="Paste a media URL..."
               autocomplete="off"
               spellcheck="false"
             />
@@ -253,6 +283,28 @@
         <div id="console-output" class="console-output" role="log" aria-live="polite"></div>
       </section>
     </main>
+  </div>
+
+  <!-- Blocking Mandatory Auto-Update Overlay -->
+  <div id="update-overlay" class="update-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="update-overlay-title">
+    <div class="update-modal">
+      <div class="update-modal-header">
+        <div class="update-spinner" aria-hidden="true"></div>
+        <div>
+          <h2 id="update-overlay-title">Updating Media Downloader</h2>
+          <div id="update-version-badge" class="update-version-badge">v0.1.0 &rarr; latest</div>
+        </div>
+      </div>
+      <p id="update-overlay-message" class="update-overlay-message">Downloading latest release...</p>
+      <div class="update-progress-track">
+        <div id="update-progress-fill" class="update-progress-fill indeterminate"></div>
+      </div>
+      <div class="update-progress-meta">
+        <span id="update-progress-pct">Preparing...</span>
+        <span id="update-progress-bytes"></span>
+      </div>
+      <p class="update-overlay-note">Inputs and downloads are paused until the update installs and restarts automatically.</p>
+    </div>
   </div>
 
   <script src="/app.js"></script>
